@@ -46,7 +46,8 @@ installer. It is not code-signed yet, so SmartScreen may warn on the first start
 Everything lives in one tabbed window (`Ctrl+Shift+T` new · `Ctrl+Shift+W` close · `Ctrl+Tab` switch).
 
 **Terminals**
-- **SSH** - Windows OpenSSH **ssh-agent**, a **private key** (with passphrase), or **password** fallback; auto-detects keys in `~/.ssh` / `%USERPROFILE%\.ssh`. Full ANSI/256/truecolor, 10k scrollback, clickable links (open in an in-app web tab), live resize, PuTTY-style copy-on-select / right-click paste (a line the terminal broke across rows is copied as **one line** - untick in ⚙ if you want the breaks; 🔗 **Copy as one line** on the hover sheet handles word-wrapped output too), font zoom (`Ctrl +/-/0`), scrollback search (`Ctrl+Shift+F`).
+- **SSH** - Windows OpenSSH **ssh-agent**, a **private key** (with passphrase), or **password** fallback; auto-detects keys in `~/.ssh` / `%USERPROFILE%\.ssh`. Full ANSI/256/truecolor, 10k scrollback, clickable links (open in an in-app web tab; **sign-in links** - a Claude Code login, any OAuth sign-in - open in your **system browser**, where you are signed in), live resize, PuTTY-style copy-on-select / right-click paste (a line the terminal broke across rows is copied as **one line** - untick in ⚙ if you want the breaks; 🔗 **Copy as one line** on the hover sheet handles word-wrapped output too), font zoom (`Ctrl +/-/0`), scrollback search (`Ctrl+Shift+F`).
+- **Logging in from a server** - Claude Code (or any tool) on an SSH host cannot open a browser, so it prints its login link. Cockpit spots it and shows a card in that tab: **🔑 Claude login · Open in browser · Copy link**. It opens in your system browser even when the link was broken over several rows, and nothing opens by itself. When the page then shows a code, paste it into the terminal. Can be switched off in Settings (Terminal).
 - **Local shell** tabs (PowerShell/cmd on Windows, `$SHELL`/zsh/bash on macOS/Linux) via a real PTY - same terminal UI, from **＋ New → Local terminal**.
 - **Broadcast typing** (⇄ in the tab bar) - mirror your keystrokes from the focused terminal to every other connected ssh/local tab, so you run a command once and it lands everywhere. The button shows the member count; participating terminals get an orange badge, and any tab can opt out from its hover cheat-sheet.
 - **Saved sessions** (host/port/user/key path) - secrets are never written to disk. **SSH auto-hop** optionally replays `ssh …` jump commands on connect (opt-in). Dropped session? **R** to reconnect, **P** to re-enter a passphrase. **📐 Fix the size** (tab hover cheat-sheet) tells the far end how big this terminal is - the resize signal, plus `stty` and `tmux refresh-client` in words, because tmux keeps whatever size its client had when it attached and a signal alone does not always reach it. It runs on its own after connecting; press it when a pane is the wrong size. Reconnecting **re-asserts the terminal size**, so a re-attached `tmux` session or a full-screen app gets the real geometry instead of falling back to 80x24 - no more dragging the window edge to make it snap.
@@ -92,8 +93,8 @@ Everything lives in one tabbed window (`Ctrl+Shift+T` new · `Ctrl+Shift+W` clos
   string - is shown masked, never matched by the filter, and **removed after a minute**; if it
   is still on the clipboard then, the clipboard is cleared too (Settings can leave it there).
 - **Send a file here** (tab hover cheat-sheet → 📤) - the mirror of the grab below: pushes a file **into the shell this terminal is in right now**, so on a multi-hop `ssh` it lands on the **last** hop, not the first - and it reaches inside `sudo` or a container too. The bytes are base64 and typed through the terminal in chunks, with the whole exchange hidden, and the size is checked on arrival. Small files only (1 MB cap); use **📁 Files** for anything larger.
-- **📁 Files (SFTP)** (the 📁 button on the top bar, the tab hover cheat-sheet, or ＋ New ▾ → 📁 Files) - browse the host you connected to: **📤 Upload**, download, and move around. You can also **drag files onto the terminal**. SFTP is attached to the first hop, so it does not follow further `ssh` hops - that is what Send a file here is for. While a file goes over SFTP (either way, from the panel or dropped on a terminal), a card in the bottom left corner shows **which file** (and which of how many), a progress bar, how much is done, the speed and the **time left**; it goes by itself a moment after the end, and a failed transfer stays a little longer with the reason.
-- **Grab / preview a file from here** (tab hover cheat-sheet → 📥 Get a file) - reaches a file straight through the current terminal session, so it works even inside a **nested `ssh`**, `sudo`, `tmux`, or a container where SFTP can't reach. Two options: **👁 Preview** shows the contents in a scrollable viewer (`.json` pretty-prints; **`.log`/`.out`/`.err` jump to the end** so you see the newest lines; binary files are declined), and **📥 Download** saves it. The transfer is hidden from the terminal (a short `[sending file …]` note stands in for the base64), leaving no clutter. The host also reports the file size, and a transfer that arrives a different size is **refused rather than saved** - a long stream can be mangled by anything that redraws the terminal instead of passing bytes through (tmux, screen), and a silently corrupt file is worse than none. Best for small and medium files; use 📁 Files (SFTP) for large ones.
+- **📁 Files (SFTP)** (the 📁 button on the top bar, the tab hover cheat-sheet, or ＋ New ▾ → 📁 Files) - browse the host you connected to: **📤 Upload**, download, and move around. You can also **drag files onto the terminal**: they land **where the shell is**, in its current folder. Cockpit asks the shell who and where it is (one hidden question) and the connection who the first host is. Same host and user: the file goes over SFTP into the shell's folder. Another host - you went on with `ssh other`, `sudo -i` or into a container - and the file is typed through the terminal instead: the shell runs a small receiver (`sh`, `head`, `base64`; nothing to install), the echo is switched off while it reads, and the size is checked at the end. Up to 100 MB, files only (zip a folder first); an existing file is never overwritten (`name (1).zip`). Keystrokes are held while it runs and **Ctrl+C stops it** - the partial file is deleted. If a program is running in the terminal (an editor, Claude Code), the shell cannot be asked, so the file goes to the first host by SFTP and the terminal says so. While a file goes over SFTP (either way, from the panel or dropped on a terminal), a card in the bottom left corner shows **which file** (and which of how many), a progress bar, how much is done, the speed and the **time left**; it goes by itself a moment after the end, and a failed transfer stays a little longer with the reason.
+- **Grab / preview a file from here** (tab hover cheat-sheet → 📥 Get a file) - reaches a file straight through the current terminal session, so it works even inside a **nested `ssh`**, `sudo`, `tmux`, or a container where SFTP can't reach. Two options: **👁 Preview** shows the contents in a scrollable viewer (`.json` pretty-prints; **`.log`/`.out`/`.err` jump to the end** so you see the newest lines; binary files are declined), and **📥 Download** saves it. The transfer is hidden from the terminal (a short `[sending file …]` note stands in for the base64), leaving no clutter. The host also reports the file size, and a transfer that arrives a different size is **refused rather than saved** - a long stream can be mangled by anything that redraws the terminal instead of passing bytes through (tmux, screen), and a silently corrupt file is worse than none. Best for small and medium files; use 📁 Files (SFTP) for large ones. When a program holds the terminal (Claude Code, vim, less), nothing is typed into it: an absolute path is fetched over the SSH connection itself (SFTP from the first host) instead, and refused when the shell is known to be on another host.
 - **Port forwarding** (tab hover cheat-sheet → 🔀 Port forwarding) - a visual SSH tunnel manager for the active connection. Port forwarding is confusing because it's hard to picture *who listens* and *which way traffic flows*, so each tunnel is drawn as a **three-node diagram** - your PC, the SSH host, the target - with a 📡 LISTENS pin and directional arrows, plus a plain-English sentence, and a live preview updates as you fill the form. Supports **Local (`-L`)** (reach an internal service from your machine), **Remote (`-R`)** (expose something of yours on the server), and **Dynamic (`-D`)** (a built-in SOCKS5 proxy). Each active tunnel shows a status dot, live connection count and bytes up/down, with a Stop button. Optionally **remember** a tunnel per host so it **auto-starts on connect**. An "allow other devices (0.0.0.0)" toggle exposes a local tunnel to your LAN. The panel is **draggable** by its header (double-click the header to re-center).
 - **Host vitals** (Terminal ▾ → 📈 Host vitals, opt-in) - a tiny live CPU / MEM / DISK sparkline strip in the **status bar**, next to the active SSH shell's name, so you can eyeball a box's health without opening `htop`. Each host is polled over a **separate exec channel** (default every 15 s, selectable 5/15/30/60 s in the same menu), so it never disturbs your interactive shell. CPU is load1 ÷ cores; colours go green → amber → red as a metric climbs. **Hover** the strip for absolute figures (e.g. `MEM 29% of 33 GB (9.6 GB used)`, `DISK 82% of 500 GB`, plus load and core count). Linux-oriented (reads `/proc` + `df`); unavailable values show `n/a`.
 - **Smart output** (Terminal ▾ → 🔎 Smart output, on by default) - makes things in the terminal scrollback clickable: click an **IP** (with optional `:port`) to open a pre-filled SSH connection, a **file path** to grab it through the current session, or a **JSON** object/array to pretty-print it in a copyable pop-up - this works on both compact single-line JSON and pretty-printed **multi-line** blocks (e.g. `cat file.json`), where clicking any line pops the enclosing object/array. URLs keep opening in an in-app web tab. IPs inside URLs are left alone; only text that actually parses as JSON gets a link. A `.json` file (a path, or a filename in an `ls -l` row) **previews structured** immediately (fetched in-band, with a Save button in the viewer). Filenames in an `ls -l` listing are grabbable too - including names with spaces, quotes or umlauts, which `ls` prints quoted (`'Price List 2026.pdf'`): the real name is used, not the quoted one. The Get-a-file dialog accepts a pasted quoted name or `My\ Docs/a.pdf` the same way.
@@ -114,7 +115,7 @@ paste / select all; anywhere else - back / forward / reload; and always *Inspect
 
 **Messaging** - **Slack** and **WhatsApp** as tabs *and* as live right-sidebar **boards** (latest messages across all channels/chats, click to jump). Slack via Socket Mode; WhatsApp via QR login (no API key). Capture any message to a note.
 
-**Google** - a **📧 Mail tab** (Gmail in a tab: triage from the keyboard, reply / forward, attachments straight into a shell), a **📅 Calendar tab** (your week, drag to make or move events), the Inbox board + **Calendar** bar with countdown, a **centered pop-up that raises the window for an imminent meeting** (with a one-click **Join**), and capture-email-to-note.
+**Google** - a **📧 Mail tab** (Gmail in a tab: triage from the keyboard, reply / forward, attachments straight into a shell), a **📅 Calendar tab** (your week, drag to make or move events), the Inbox board + **Calendar** bar with countdown, a **centered pop-up that raises the window for an imminent meeting** (with a one-click **Join**; when several meetings start at the same time, each gets its own row and Join, plus **Join all**), and capture-email-to-note. The Calendar bar, Home and the mini window also offer a Join for every call in that slot.
 
 **Terminal presets** - a terminal that sets itself up. A preset is a name and a list of steps that Cockpit
 types for you: `ssh` somewhere, wait, attach to tmux, set the tab title. You write them once, as plain text,
@@ -146,6 +147,7 @@ A name in brackets starts a preset; then one step per line:
 | Line | What it does |
 |---|---|
 | any other line | typed into the terminal, with Enter |
+| `enter` | presses just the Enter key (`return` works too). An empty line does nothing, it only spaces the text out |
 | `wait-prompt` | goes on when the shell is back at its prompt - whatever your prompt looks like. If ssh asks for a password or a yes/no on the way, the strip says so: you answer it, the preset goes on after. Waits 2 minutes, `wait-prompt 300` for longer |
 | `ask: host` | asks for a value when the preset starts; `{host}` in any later line is the answer. `ask: host = db1` gives it a default. The answers you gave last time are offered again |
 | `sleep 3` | a pause of 3 seconds, made by Cockpit - nothing is typed |
@@ -153,7 +155,7 @@ A name in brackets starts a preset; then one step per line:
 | `title: Name` | sets the tab title, at the start or between two steps |
 | `start: local` | where a **new** tab starts: a local terminal (the default), or `start: name of a saved connection` |
 | `cwd: folder` | the folder a new local terminal opens in |
-| `run: sleep 3` | types the line exactly as written (here: the shell's own `sleep`) |
+| `run: sleep 3` | types the line exactly as written (here: the shell's own `sleep`; use it the same way for a command that is called `enter` or `return`) |
 | `# note` | ignored |
 
 **Save presets** says what it understood, or names the line with a mistake.
@@ -425,7 +427,8 @@ it. The compose panel says so when it is missing.
 **＋ New ▾ → 📅 Calendar**, or a click on the next-meeting chip in the status bar (while it
 flashes for a meeting about to start, that click still just stops the flash), opens your
 **primary** Google calendar as a week: Monday to Sunday, an hour grid with a red line at
-the time now, all-day events (and anything a day or longer) as bars on top. Events that
+the time now, all-day events (and anything a day or longer) as bars on top. The calendar
+week (ISO 8601, e.g. "KW 48") sits next to the dates. Events that
 overlap share their column. Invitations you have not answered are outlined, a *maybe* is
 striped, a *no* is faded and struck through.
 
@@ -450,6 +453,15 @@ striped, a *no* is faded and struck through.
   No for an invitation, Details, Join, Edit, **Duplicate** (the editor with a copy, to put on
   another day), Open in Google Calendar and Delete. Right-click free time for a new event there,
   or the all-day row for a new all-day event.
+- **📝 Meeting notes** - right-click an event → **Add a note…** (or 📝 in its Details) to write
+  your prep: what to ask, what to show, `[ ]` lines become tasks. The note stays **on this
+  computer** - nothing of it goes to Google or to the guests. When the meeting comes up, the
+  announcement shows it (several meetings at once: a line each), with **📝 Edit note** to add what
+  happens during the call; the popup's own **Add a note** works for a meeting you had not prepared.
+  The event carries a 📝 in the week and the status bar's list, and the note lives on as a sticky
+  note on the **Notes board** (titled with the meeting and its date, with Join and Calendar
+  buttons), so you can look at it again afterwards. Each occurrence of a repeating meeting has
+  its own note.
 - **Undo**: a move, a change of length, a colour, a new event and a delete can be taken back for 8
   seconds (the toast's **Undo**, or `z`). `Delete` deletes the event you clicked last.
 - **What can be changed**: your own events, and those whose organizer lets guests change
@@ -498,7 +510,7 @@ operator like `from:` are searched exactly as typed. The tab comes back on resta
   else as Gmail's default, and you can pick another.
   More of Gmail's own: `[`/`]` archive and open the previous / next conversation, `!` report spam,
   `+`/`-` important / not important, `n`/`p` next / previous message in the conversation,
-  `;`/`:` expand / collapse them all, `Ctrl+R` or `Shift+N` refresh (the list and the open conversation are read again), and `g` then `i` `u` `s` `t` `a` `d` to go to
+  `;`/`:` expand / collapse them all, `F5`, `Ctrl+R` or `Shift+N` refresh (the list is read again, scrolled to the top, and the newest conversation is opened), and `g` then `i` `u` `s` `t` `a` `d` to go to
   Inbox, Unread, Starred, Sent, All mail or Drafts (`g` `l` picks a label). `Shift+D` asks the agent
   for a reply when it is set up. Archive, trash and spam act at once and can be undone for 8 s.
 - **Reading safely** - HTML mail is shown in a sandboxed frame that cannot run scripts, and
@@ -519,6 +531,10 @@ operator like `from:` are searched exactly as typed. The tab comes back on resta
   hides its destination (newsletters, shorteners) the card offers **🔍 Where does it go?**,
   which follows it without opening it - the sender may count that as a click, so it only happens
   when you ask. Share buttons stay share buttons. Settings → Google turns the clean opening off.
+- **Replies start with a greeting** - Reply and Reply all open with "Hi Anna," (the first name
+  of the person it goes to, from the name or the address; just "Hi," when none can be told) and
+  the cursor on the line below. Change To and an untouched greeting follows; edit it and it is
+  yours. Quick replies bring their own text, and an AI reply writes its own greeting.
 - **Signatures per recipient type** - Settings → Google holds a **short** signature for
   colleagues and a **full** one for everyone else. Colleagues are the domains you list (or, with
   none listed, your own domain - unless that is gmail.com or another public provider). The
@@ -601,8 +617,11 @@ operator like `from:` are searched exactly as typed. The tab comes back on resta
   the list. ↓ in an empty field lists the people you write to most. The list is built from your
   own sent and received mail (no extra Google permission), kept in `mail-contacts.json` in the
   data folder, refreshed daily, and forgotten when you disconnect Google.
-- **Snippets** - predefined texts. In a message type `;thx` then Space or Tab, or `;;` /
-  `Ctrl+Space` to pick one from a list (↑↓ + Enter). Variables fill themselves in: `{first}`
+- **Snippets** - predefined texts. In a message type `;` and a few letters: a list under the
+  cursor shows the snippets whose key or name fits (`;pl` finds "Please let us"); Enter or Tab
+  puts in the highlighted one, ↑↓ or the mouse choose another, Esc closes the list. A full key
+  (`;thx`) followed by Space expands at once; `;;` / `Ctrl+Space` opens the picker with a
+  filter box. Variables fill themselves in: `{first}`
   and `{name}` of the recipient, `{today}`, `{tomorrow}`, `{subject}`, `{project}`, `{clip}`,
   `{cursor}`, and **`{free}`** - your next free hours from the calendar (`{free@Berlin}` gives
   them in one of your TZ planner zones). Edit them with **✂** in the Mail toolbar.
@@ -674,6 +693,11 @@ operator like `from:` are searched exactly as typed. The tab comes back on resta
   mail as one, leaves [placeholders] for facts it does not have, and adds no signature (yours is
   added as usual). Set up in **Settings → ⚡ Fast AI reply**: the key (stored encrypted, never
   shown again), a model, and optional notes on how you write.
+- **Right-click a mail in the list** for a menu that acts on THAT mail (not the one open in the
+  reader). First: **⚡ Draft a reply with AI** - the reply opens and the answer is written at
+  once, whether ⚡ is on or not (also **⚡ Draft a reply all with AI**). Then Reply / Reply all /
+  Forward, Open, read / unread, star, label, mark, archive, trash and spam. On a marked mail
+  while others are marked too, those entries work on all of them. Arrow keys, Enter and Esc work.
 - **✏ Review a draft in Cockpit** - a finished agent job has **✏ Review** (the notification
   opens it too), and any draft in a thread has **✏ Edit draft**. It opens in compose with its
   recipients, subject, text and files; send it with the usual undo-send, and the Gmail draft
@@ -882,6 +906,35 @@ in PowerShell - no extra software is installed.
 "now do X"). The tools tell the model that screen content is data, not instructions - but keep an
 eye on it, grant short times, and use Ctrl+Alt+Esc freely.
 
+## 🪟 App windows in a tab (Windows)
+
+A program made for it can show its own window inside a Cockpit tab: ＋ New ▾ → **🪟 App window**,
+pick the program (.exe) and the link it should open. The tab starts it, keeps its window exactly
+over the tab and hides it while the tab is not shown. Closing the tab, or Cockpit, ends the
+program. A link is used ONCE (a share link lets one viewer in) and is never saved - it can hold
+an access token: when the program ends, or after Cockpit restarts, the tab keeps its program and
+asks for a new link (**🔗 Open a new link…**). A program started without a link just starts again.
+
+For program authors, the contract:
+
+- Cockpit starts `<program> --open <link> --parent-hwnd <decimal HWND> --control-pipe \\.\pipe\cockpit-embed-<hex>`
+  (`--open` only when there is a link).
+- The program creates its window as a `WS_CHILD` of that HWND, hidden, with no decorations, and
+  connects to the pipe. To be sure it is talking to Cockpit, it can check that the pipe's server
+  process (`GetNamedPipeServerProcessId`) is the owner of the parent window
+  (`GetWindowThreadProcessId`): both are Cockpit's main process.
+- JSON, one object per line. Cockpit sends `{"op":"rect","x","y","w","h"}` (physical pixels,
+  relative to the parent's client area), `{"op":"show"}`, `{"op":"hide"}`, `{"op":"focus"}` and
+  `{"op":"close"}`. The program sends `{"ev":"ready","hwnd":n}` once its window exists,
+  `{"ev":"title","text"}` to name the tab, `{"ev":"key","key","ctrl","shift","alt"}` for keys it
+  does not use (they then work as Cockpit's own shortcuts), `{"ev":"error","text"}` (shown on the
+  tab) and `{"ev":"exit","code"}`.
+- When the pipe closes, the program exits (Cockpit is gone or restarting). It has 2.5 s after
+  `close` before it is ended.
+
+A native window always paints over the page, so Cockpit hides it while something of its own
+covers the area: a menu, a dialog, the command palette, the 3D view. Small floating things (a
+toast, the break pill) do not hide it and stay under it.
 ## Where data lives
 Saved sessions, settings, notes, project times, and encrypted tokens live in the app's
 `Cockpit` data folder (profiles only - no passwords/passphrases on disk):

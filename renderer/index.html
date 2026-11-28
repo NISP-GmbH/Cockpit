@@ -33,6 +33,7 @@
             </div>
             <button id="code-btn" title="Open VS Code (code-server) — Shift-click to choose a folder">🧑‍💻 VS Code</button>
             <button id="web-btn" title="Open a web page">🌐 Web page</button>
+            <button id="app-window-btn" title="A program's own window inside a tab (a program made for it: it gets --parent-hwnd and --control-pipe)">🪟 App window</button>
             <button id="notes-btn" title="Notes board">📝 Notes</button>
             <button id="expose-btn" title="3D overview of all tabs (F3)">🧊 3D view</button>
             <div class="tab-menu-sub">
@@ -567,8 +568,12 @@
         <div class="ma-icon">📅</div>
         <div id="ma-title" class="ma-title"></div>
         <div id="ma-when" class="ma-when"></div>
+        <div id="ma-note" class="ma-note hidden"></div>
+        <div id="ma-list" class="ma-list hidden"></div>
         <div class="ma-actions">
           <a id="ma-join" class="ma-join hidden" target="_blank">▶ Join meeting</a>
+          <button id="ma-join-all" type="button" class="ma-join hidden">▶ Join all</button>
+          <button id="ma-note-btn" type="button" class="ma-dismiss hidden" title="A note of your own for this meeting - kept on this computer">📝 Add a note</button>
           <button id="ma-dismiss" type="button" class="ma-dismiss">Dismiss</button>
         </div>
       </div>
@@ -776,6 +781,10 @@
           <label class="settings-check" style="margin-top: 6px">
             <input type="checkbox" id="set-where-auto" />
             Find out host and folder by itself for the tab title (types one silent command, only at a shell prompt)
+          </label>
+          <label class="settings-check" style="margin-top: 6px">
+            <input type="checkbox" id="set-login-links" />
+            Sign-in links (a Claude login, any OAuth sign-in) open in the system browser; in an SSH tab a card offers them as they appear
           </label>
           <label class="settings-check" style="margin-top: 6px">
             <input type="checkbox" id="set-clip-on" />
@@ -995,7 +1004,7 @@
           <div class="settings-status">
             A preset is one terminal tab that types its own commands. Start one from ＋ New → Presets.
             Write a name in brackets, then one step per line:
-            a command &middot; <code>sleep 3</code> (a pause, in seconds) &middot;
+            a command &middot; <code>enter</code> (just the Enter key; an empty line is skipped) &middot; <code>sleep 3</code> (a pause, in seconds) &middot;
             <code>wait: text</code> (go on when that text shows up, e.g. a prompt; <code>wait 60: text</code> for longer than 30 s) &middot;
             <code>wait-prompt</code> (go on when the shell is back at its prompt, whatever it looks like) &middot;
             <code>ask: host</code> or <code>ask: host = db1</code> (asked when it starts; <code>{host}</code> in any line is the answer) &middot;
@@ -1155,6 +1164,8 @@
     <script src="sudoku-engine.js"></script>
     <script src="sudoku.js"></script>
     <script src="calendar.js"></script>
+    <script src="meetnotes.js"></script>
+    <script src="embed.js"></script>
     <script src="renderer.js"></script>
 </body>
 </html>

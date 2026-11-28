@@ -41,6 +41,10 @@ contextBridge.exposeInMainWorld('sshApi', {
     ipcRenderer.invoke('sftp:download', { tabId, remotePath, name }),
   sftpUpload: (tabId, dir) => ipcRenderer.invoke('sftp:upload', { tabId, dir }),
   sftpUploadPaths: (tabId, dir, paths) => ipcRenderer.invoke('sftp:uploadPaths', { tabId, dir, paths }),
+  sshFirstHop: (tabId) => ipcRenderer.invoke('ssh:firstHop', { tabId }),
+  sftpReadFile: (tabId, remotePath, max) => ipcRenderer.invoke('sftp:readFile', { tabId, remotePath, max }),
+  sshStreamIn: (tabId, path, size, index, count) => ipcRenderer.invoke('ssh:streamIn', { tabId, path, size, index, count }),
+  sshStreamStop: (tabId) => ipcRenderer.send('ssh:streamStop', { tabId }),
   // { tabId, dir: up|down, name, index, count, done, total } while a transfer runs
   onSftpProgress: (cb) => {
     const handler = (_e, p) => cb(p);
@@ -192,6 +196,16 @@ contextBridge.exposeInMainWorld('sshApi', {
     const handler = (_e, payload) => cb(payload);
     ipcRenderer.on('screen:page', handler);
     return () => ipcRenderer.removeListener('screen:page', handler);
+  },
+  // --- App windows in a tab (embed-host.js) ---
+  embedOpen: (tabId, exe, link) => ipcRenderer.invoke('embed:open', { tabId, exe, link }),
+  embedOp: (tabId, msg) => ipcRenderer.send('embed:op', { tabId, msg }),
+  embedClose: (tabId) => ipcRenderer.send('embed:close', { tabId }),
+  embedPickExe: () => ipcRenderer.invoke('embed:pickExe'),
+  onEmbedEvent: (cb) => {
+    const handler = (_e, payload) => cb(payload);
+    ipcRenderer.on('embed:event', handler);
+    return () => ipcRenderer.removeListener('embed:event', handler);
   },
   focusWindow: () => ipcRenderer.invoke('app:focus'),
   bringToFront: () => ipcRenderer.invoke('app:toFront'),

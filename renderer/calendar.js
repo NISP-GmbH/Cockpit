@@ -144,6 +144,15 @@ function calRangeLabel(ws) {
   if (ws.getMonth() !== we.getMonth()) return mon(ws) + ' ' + ws.getDate() + ' - ' + mon(we) + ' ' + we.getDate() + ', ' + we.getFullYear();
   return mon(ws) + ' ' + ws.getDate() + ' - ' + we.getDate() + ', ' + we.getFullYear();
 }
+// ISO 8601 week number (KW) of the week holding this date: the week of its Thursday, counted in
+// that Thursday's year (Dec 29, 2025 is KW 1 of 2026). Calendar days via Date.UTC, so DST is no issue.
+function calIsoWeek(date) {
+  const dow = (date.getDay() + 6) % 7; // Monday = 0
+  const th = new Date(date.getFullYear(), date.getMonth(), date.getDate() - dow + 3);
+  const y = th.getFullYear();
+  const day = (Date.UTC(y, th.getMonth(), th.getDate()) - Date.UTC(y, 0, 1)) / 86400000;
+  return { week: 1 + Math.floor(day / 7), year: y };
+}
 // 24h clock time of a moment in a zone ("09:00", "14:30"); '' for a zone that is not one.
 function calZoneTime(t, zone) {
   try {
@@ -244,7 +253,7 @@ function createCalendarTab() {
     '<button class="cal-btn" data-c="today" title="This week (t)">Today</button>' +
     '<button class="cal-btn cal-nav" data-c="prev" title="The week before (← or k)">◀</button>' +
     '<button class="cal-btn cal-nav" data-c="next" title="The week after (→ or j)">▶</button>' +
-    '<span class="cal-range"></span><span class="cal-state"></span>' +
+    '<span class="cal-range"></span><span class="cal-kw"></span><span class="cal-state"></span>' +
     '<span class="cal-spacer"></span>' +
     '<span class="cal-zones"></span>' +
     '<button class="cal-btn" data-c="refresh" title="Read the calendar again (r)">⟳</button>' +
@@ -409,6 +418,12 @@ function calRender() {
   p.style.setProperty('--cal-cols', 'repeat(' + (zones.length + 1) + ', var(--cal-gut)) repeat(7, minmax(0, 1fr))');
   p.style.setProperty('--cal-hour', hh + 'px');
   p.querySelector('.cal-range').textContent = calRangeLabel(ws);
+  const kw = calIsoWeek(ws);
+  const kwEl = p.querySelector('.cal-kw');
+  if (kwEl) {
+    kwEl.textContent = 'KW ' + kw.week;
+    kwEl.title = 'Calendar week ' + kw.week + ' of ' + kw.year + ' (ISO 8601)';
+  }
   p.querySelector('.cal-state').textContent = st.loading ? 'loading…' : '';
   calRenderZoneChips();
   calRenderBanner();
@@ -498,8 +513,10 @@ function calEvEl(seg, hh, now) {
   const { s } = calSpan(ev);
   const time = calHM(s) + ' - ' + calHM(e);
   el.title = ev.summary + '\n' + time + (ev.location ? '\n' + ev.location : '');
+  const noted = typeof meetNoteFor === 'function' && meetNoteFor(ev.id);
+  if (noted) el.title += '\n📝 ' + String(noted.text || '').trim().slice(0, 300);
   el.innerHTML =
-    '<div class="cal-ev-t">' + escapeHtml(ev.summary) + '</div>' +
+    '<div class="cal-ev-t">' + (noted ? '<span class="cal-ev-note" title="You have a note for this meeting">📝</span>' : '') + escapeHtml(ev.summary) + '</div>' +
     (h >= 30 ? '<div class="cal-ev-time">' + escapeHtml(time) + (ev.location && h >= 46 ? ' · ' + escapeHtml(ev.location) : '') + '</div>' : '') +
     (calEditable(ev) && seg.last ? '<div class="cal-grip" title="Drag to change the end"></div>' : '');
   return el;
@@ -600,6 +617,10 @@ function calShowPop(ev, anchor) {
   }
   const desc = calDescText(ev.description);
   if (desc) h += '<div class="cp-desc">' + (typeof mailLinkify === 'function' ? mailLinkify(escapeHtml(desc)) : escapeHtml(desc)) + '</div>';
+  // the user's own note (meetnotes.js) - local, never sent anywhere
+  const mn = typeof meetNoteFor === 'function' ? meetNoteFor(ev.id) : null;
+  const mnText = mn ? String(mn.text || '').trim() : '';
+  if (mnText) h += '<div class="cp-note"><div class="cp-note-h">📝 My note <button class="cal-btn" data-p="note">Edit</button></div><div class="cp-note-t">' + meetNoteHtml(mnText) + '</div></div>';
   if (ev.myStatus && !ev.organizer.self) {
     h +=
       '<div class="cp-rsvp"><span class="cp-dim">Going?</span>' +
@@ -607,6 +628,7 @@ function calShowPop(ev, anchor) {
       '</div>';
   }
   h += '<div class="cp-acts">';
+  if (!mnText) h += '<button class="cal-btn" data-p="note" title="A note of your own - kept on this computer, shown when the meeting comes up">📝 Add a note</button>';
   if (calEditable(ev)) h += '<button class="cal-btn" data-p="edit" title="Change it">✎ Edit</button><button class="cal-btn" data-p="delete" title="Delete it (Delete)">🗑 Delete</button>';
   if (ev.htmlLink) h += '<button class="cal-btn" data-p="open" title="Open it in Google Calendar">Open in Google Calendar</button>';
   h += '<button class="mail-x cp-x" data-p="close" title="Close (Esc)">✕</button></div>';
@@ -666,6 +688,10 @@ function calMenu(ev, x, y, slot) {
       h += '<div class="cm-sep"></div>';
     }
     h += '<button class="cm-item" data-m="details">Details</button>';
+    h +=
+      '<button class="cm-item" data-m="note" title="A note of your own for this meeting - kept on this computer, shown when the meeting comes up">📝 ' +
+      (typeof meetNoteFor === 'function' && meetNoteFor(ev.id) ? 'Edit my note…' : 'Add a note…') +
+      '</button>';
     if (ev.meetLink) h += '<button class="cm-item" data-m="join">Join the meeting</button>';
     if (calEditable(ev)) h += '<button class="cm-item" data-m="edit">✎ Edit…</button>';
     if (calMayEdit()) h += '<button class="cm-item" data-m="duplicate" title="A new event with the same details - you see it before it is made">⧉ Duplicate…</button>';
@@ -743,6 +769,7 @@ function calMenuAct(b) {
   if (!ev) return;
   const el = calEl('.cal-ev[data-id="' + CSS.escape(ev.id) + '"], .cal-bar[data-id="' + CSS.escape(ev.id) + '"]');
   if (k === 'details') calShowPop(ev, el);
+  else if (k === 'note') meetNoteEdit(ev);
   else if (k === 'join') api.openExternal(ev.meetLink);
   else if (k === 'edit') calEditor(ev, null);
   else if (k === 'duplicate') calDuplicate(ev);
@@ -1236,6 +1263,7 @@ function calWire(rec) {
     else if (k === 'edit') calEditor(ev, null);
     else if (k === 'delete') calDelete(ev);
     else if (k === 'rsvp') calRespond(ev, b.dataset.r);
+    else if (k === 'note') meetNoteEdit(ev);
   });
   // a click somewhere else closes the popover - and the menu, wherever the click is
   p.addEventListener('pointerdown', (e) => {
@@ -1436,5 +1464,5 @@ if (typeof tabKinds !== 'undefined') {
   document.getElementById('calendar-btn')?.addEventListener('click', () => createCalendarTab());
 }
 if (typeof module !== 'undefined' && module.exports) {
-  module.exports = { calAddDays, calWeekStart, calDayKey, calFromKey, calWallMin, calAt, calSnap, calSpan, calIsBar, calSegments, calLanes, calBars, calRangeLabel, calZoneTime, calZoneShort, calZoneGutter, calHM };
+  module.exports = { calAddDays, calWeekStart, calDayKey, calFromKey, calWallMin, calAt, calSnap, calSpan, calIsBar, calSegments, calLanes, calBars, calRangeLabel, calIsoWeek, calZoneTime, calZoneShort, calZoneGutter, calHM };
 }

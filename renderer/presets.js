@@ -34,6 +34,7 @@ const PRESET_SECRET = /\b(password|passphrase|passcode|pin|verification code|one
 // Text -> { presets, errors }. A preset: { name, start, cwd, asks, steps }, an ask
 // { name, def }, a step one of
 //   { k: 'cmd', text } | { k: 'sleep', ms } | { k: 'wait', text, ms } | { k: 'prompt', ms } | { k: 'title', text }
+// A cmd with no text is the Enter key alone: blank lines only space a preset out, so it has a word.
 function presetParse(text) {
   const presets = [];
   const errors = [];
@@ -76,6 +77,8 @@ function presetParse(text) {
     } else if ((m = /^wait(?:\s+(\d+(?:\.\d+)?))?\s*:\s*(.+)$/i.exec(line))) {
       const sec = Math.min(PRESET_SLEEP_MAX, m[1] ? parseFloat(m[1]) : PRESET_WAIT_DEFAULT);
       cur.steps.push({ k: 'wait', text: m[2].trim(), ms: Math.round(sec * 1000) });
+    } else if (/^(enter|return)$/i.test(line)) {
+      cur.steps.push({ k: 'cmd', text: '' });
     } else if ((m = /^run\s*:\s*(.+)$/i.exec(line))) {
       cur.steps.push({ k: 'cmd', text: m[1] });
     } else {
@@ -112,7 +115,7 @@ function presetFirstTitle(p, vars) {
   return p.name;
 }
 function presetStepText(s, p, vars) {
-  if (s.k === 'cmd') return presetFill(s.text, p, vars);
+  if (s.k === 'cmd') return presetFill(s.text, p, vars) || 'Enter';
   if (s.k === 'sleep') return 'pause ' + s.ms / 1000 + ' s';
   if (s.k === 'wait') return 'waiting for "' + presetFill(s.text, p, vars) + '"';
   if (s.k === 'prompt') return 'waiting for the prompt';
@@ -257,7 +260,7 @@ function presetMenuRender() {
   for (const p of termPresets) {
     const b = document.createElement('button');
     b.textContent = '⚡ ' + p.name;
-    const cmds = p.steps.filter((s) => s.k === 'cmd').map((s) => s.text);
+    const cmds = p.steps.filter((s) => s.k === 'cmd').map((s) => s.text || 'Enter');
     b.title =
       (p.start === 'local' ? 'A new local terminal' : 'A new tab connected to ' + p.start) + ', then: ' + cmds.join('  →  ') +
       (p.asks.length ? '\nAsks first: ' + p.asks.map((a) => a.name).join(', ') : '') +
@@ -467,7 +470,7 @@ function presetFlyShow(btn, rec) {
     b.className = 'th-cmd th-plain' + (linked === p ? ' on' : '');
     b.textContent = (linked === p ? '● ' : '⚡ ') + p.name;
     b.dataset.preset = p.name;
-    b.title = 'Types into THIS terminal: ' + p.steps.filter((s) => s.k === 'cmd').map((s) => s.text).join('  →  ') + (p.asks.length ? '\nAsks first: ' + p.asks.map((a) => a.name).join(', ') : '');
+    b.title = 'Types into THIS terminal: ' + p.steps.filter((s) => s.k === 'cmd').map((s) => s.text || 'Enter').join('  →  ') + (p.asks.length ? '\nAsks first: ' + p.asks.map((a) => a.name).join(', ') : '');
     b.addEventListener('click', () => {
       els.tabHelp.classList.add('hidden');
       presetApply(rec, p.name);
@@ -1024,7 +1027,7 @@ function presetRecText(rec, name) {
   lines.push('title: ' + name);
   pre.concat(cmds).forEach((c, i) => {
     if (i) lines.push('wait-prompt');
-    lines.push(/^\[.*\]$/.test(c) || /^(start|cwd|ask|title|run|sleep|wait)\b/i.test(c) || c.startsWith('#') ? 'run: ' + c : c);
+    lines.push(/^\[.*\]$/.test(c) || /^(start|cwd|ask|title|run|sleep|wait|enter|return)\b/i.test(c) || c.startsWith('#') ? 'run: ' + c : c);
   });
   return lines.join('\n');
 }

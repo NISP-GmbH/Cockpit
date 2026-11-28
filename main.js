@@ -13,6 +13,7 @@ const { WhatsAppManager } = require('./whatsapp-manager');
 const { GoogleManager, _mail: mailUtil } = require('./google-manager');
 const { LocalPty } = require('./local-pty');
 const { ScreenControl } = require('./screen-control');
+const { EmbedHost } = require('./embed-host');
 const { ClipHistory } = require('./clip-history');
 const { AgentManager } = require('./agent-manager');
 const { AiReply } = require('./ai-reply');
@@ -75,6 +76,8 @@ const localPty = new LocalPty((ch, payload) => {
 });
 let screenCtl = null; // ScreenControl, created once userData is known
 const codeServer = new CodeServerManager();
+// Native app windows inside a tab (embed-host.js): their control pipes live in THIS process.
+const embedHost = new EmbedHost({ getWindow: () => mainWindow, emit: (p) => send('embed:event', p) });
 const PDF_PREVIEW_DIR = path.join(os.tmpdir(), 'cockpit-pdf-preview');
 // Clipboard history lives here, where the system clipboard is; memory only (clip-history.js).
 const clipHistory = new ClipHistory({ clipboard, onChange: (entries) => send('clip:changed', { entries }) });
@@ -189,6 +192,8 @@ function createWindow() {
   mainWindow.on('closed', () => {
     mainWindow = null;
     destroyPipWindow(); // PiP is a window too — don't keep the app alive after main closes
+    if (screenCtl) screenCtl.closeWindows(); // so are screen control's pill and ring, even hidden
+    embedHost.closeAll(); // an app window in a tab has nothing to live in any more
   });
 }
 
@@ -638,6 +643,19 @@ app.whenReady().then(() => {
     mainWindow.focus();
   });
 
+  // ---- App windows in a tab (embed-host.js) ----
+  ipcMain.handle('embed:open', (_e, o) => embedHost.open(o && o.tabId, { exe: o && o.exe, link: o && o.link }));
+  ipcMain.on('embed:op', (_e, o) => o && embedHost.op(o.tabId, o.msg));
+  ipcMain.on('embed:close', (_e, o) => o && embedHost.close(o.tabId));
+  ipcMain.handle('embed:pickExe', async () => {
+    const res = await dialog.showOpenDialog(mainWindow, {
+      properties: ['openFile'],
+      title: 'The program to show in the tab',
+      filters: process.platform === 'win32' ? [{ name: 'Programs', extensions: ['exe'] }] : [],
+    });
+    return res.canceled || !res.filePaths.length ? { ok: false, canceled: true } : { ok: true, path: res.filePaths[0] };
+  });
+
   // ---- Web extensions IPC ----
   ipcMain.handle('web:addExtension', async () => {
     const res = await dialog.showOpenDialog(mainWindow, {
@@ -740,6 +758,19 @@ app.whenReady().then(() => {
       return { ok: true, savedTo: res.filePath };
     } catch (err) {
       return { ok: false, error: err.message || String(err) };
+    }
+  });
+  // "Grab file" while a program holds the terminal: the bytes over SFTP instead (first hop).
+  // ssh2 status 2 = no such file, 3 = permission denied.
+  ipcMain.handle('sftp:readFile', async (_e, { tabId, remotePath, max }) => {
+    try {
+      if (typeof remotePath !== 'string' || !remotePath.startsWith('/')) return { ok: false, error: 'An absolute path is needed' };
+      const cap = Math.min(Number(max) || 90000000, 90000000);
+      const buf = await ssh.sftpReadFile(tabId, remotePath, cap);
+      return { ok: true, b64: buf.toString('base64'), size: buf.length };
+    } catch (err) {
+      const code = err.code === 2 ? 'ENOENT' : err.code === 3 ? 'EACCES' : err.code || '';
+      return { ok: false, code, size: err.size, error: err.message || String(err) };
     }
   });
   // Save a base64 blob captured in-band from a terminal ("Grab file from here").
@@ -909,6 +940,28 @@ app.whenReady().then(() => {
     } catch (err) {
       return { ok: false, error: err.message || String(err) };
     }
+  });
+  // A file dropped on a terminal whose shell is on ANOTHER host than the connection's (ssh in
+  // ssh, sudo): who the first hop is, and the base64 pump for the in-band receiver.
+  ipcMain.handle('ssh:firstHop', async (_e, { tabId }) => ssh.firstHop(tabId));
+  const inbandStreams = new Map(); // tabId -> { stopped }
+  ipcMain.handle('ssh:streamIn', async (_e, { tabId, path: local, size, index, count }) => {
+    if (inbandStreams.has(tabId)) return { ok: false, error: 'Another file is still being sent to this terminal' };
+    const job = { stopped: false };
+    inbandStreams.set(tabId, job);
+    try {
+      const base = path.basename(String(local || ''));
+      const r = await ssh.streamBase64(tabId, String(local || ''), size, sftpProgress(tabId, 'up', base, index || 0, count || 1, size || 0), () => job.stopped);
+      return { ok: true, ...r };
+    } catch (err) {
+      return { ok: false, canceled: job.stopped, error: err.message || String(err) };
+    } finally {
+      inbandStreams.delete(tabId);
+    }
+  });
+  ipcMain.on('ssh:streamStop', (_e, { tabId }) => {
+    const j = inbandStreams.get(tabId);
+    if (j) j.stopped = true;
   });
   ipcMain.handle('sftp:delete', async (_e, { tabId, path: p, isDir }) => {
     try {
@@ -1405,6 +1458,7 @@ app.on('before-quit', () => {
   if (whatsapp) whatsapp.disconnect();
   localPty.disposeAll();
   if (screenCtl) screenCtl.dispose();
+  embedHost.closeAll();
   codeServer.stop();
   appTracker.stop();
   if (appStore) appStore.flush();

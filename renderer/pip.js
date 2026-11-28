@@ -6,7 +6,7 @@
 
 const byId = (id) => document.getElementById(id);
 let data = { meeting: null, tasksOpen: 0, tasksOverdue: 0, relax: null };
-let meetLink = '';
+let joins = []; // one per call when several meetings start together
 
 window.sshApi.onPipData((d) => {
   if (d) data = d;
@@ -43,13 +43,14 @@ function render() {
   const lead = m ? m.startMs - now : Infinity;
   const alerting = m && lead <= 3 * 60000 && now < m.startMs + 15 * 60000;
   document.body.classList.toggle('alert', !!alerting);
-  meetLink = (m && m.meetLink) || '';
+  joins = !m ? [] : m.joins || (m.meetLink ? [{ summary: m.summary, url: m.meetLink }] : []);
+  const others = m && m.names && m.names.length > 1 ? ' +' + (m.names.length - 1) : '';
 
   // Priority: imminent meeting -> Time Relax phase -> upcoming meeting (<=60m) -> clock.
   const rx = data.relax;
   if (alerting) {
     primary.textContent = lead >= 0 ? '📅 ' + fmtCountdown(lead) : '📅 now';
-    secondary.textContent = m.summary || 'Meeting';
+    secondary.textContent = (m.summary || 'Meeting') + others;
   } else if (rx) {
     const icon = RX_ICON[rx.phase] || '🍵';
     const label = RX_LABEL[rx.phase] || 'Work';
@@ -62,13 +63,13 @@ function render() {
     }
   } else if (m && lead <= 60 * 60000) {
     primary.textContent = '📅 ' + fmtCountdown(lead);
-    secondary.textContent = m.summary || 'Meeting';
+    secondary.textContent = (m.summary || 'Meeting') + others;
   } else {
     primary.textContent = '🕐 ' + nowClock();
-    secondary.textContent = m ? 'Next: ' + shortName(m.summary) : 'No meetings';
+    secondary.textContent = m ? 'Next: ' + shortName(m.summary) + others : 'No meetings';
   }
 
-  // Footer: task glance + a Join button when the active meeting has a link.
+  // Footer: task glance + a Join button per call (numbered, the name in the tooltip).
   foot.innerHTML = '';
   const tasks = document.createElement('span');
   tasks.className = 'pip-tasks';
@@ -79,17 +80,17 @@ function render() {
     tasks.textContent = '☑ ' + (data.tasksOpen || 0) + ' open';
   }
   foot.appendChild(tasks);
-  if (meetLink) {
+  joins.forEach((j, i) => {
     const join = document.createElement('button');
     join.className = 'pip-join';
-    join.textContent = 'Join';
-    join.title = meetLink;
+    join.textContent = joins.length > 1 ? 'Join ' + (i + 1) : 'Join';
+    join.title = (j.summary || 'Meeting') + '\n' + j.url;
     join.addEventListener('click', (e) => {
       e.stopPropagation();
-      window.sshApi.openExternal(meetLink);
+      window.sshApi.openExternal(j.url);
     });
     foot.appendChild(join);
-  }
+  });
 }
 
 // Click the window (outside buttons) → bring the main Cockpit window forward.

@@ -912,6 +912,16 @@ class ScreenControl {
     for (const a of [...this.asks.values()]) a.resolve('deny');
     if (had) this._grantsChanged('stopped', null, why || 'Stopped');
   }
+  // The main window closed: no grant outlives it (nothing could answer a question), and none of
+  // our windows may keep the app alive. window-all-closed only fires once EVERY window is gone,
+  // and the pill is only HIDDEN when the last grant ends - so a closed Cockpit kept running with
+  // no window at all, and its launcher never restarted it. A new grant makes them again.
+  closeWindows() {
+    this.stop('Cockpit window closed');
+    if (this.indicator && !this.indicator.isDestroyed()) this.indicator.destroy();
+    this.indicator = null;
+    this._ringDrop();
+  }
   _grantsChanged(kind, tabId, extra) {
     const title = tabId ? this.titles.get(tabId) || 'a terminal' : '';
     if (kind === 'granted') this._log(tabId, '🖱 Screen control allowed for ' + title, extra === 'tab' ? 'until the tab closes' : extra + ' min');

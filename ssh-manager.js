@@ -284,10 +284,141 @@ class SSHManager {
     return true;
   }
 
+  // One file's bytes over the connection's own SFTP channel - never through the terminal.
+  // For "Grab file" while a program (Claude Code) holds the terminal: typing the question there
+  // would land in the program's input. The FIRST hop's file system, so the caller decides
+  // whether that is where the file is. Refuses directories and anything over `max`.
+  async sftpReadFile(tabId, remotePath, max) {
+    const sftp = await this._getSftp(tabId);
+    const st = await new Promise((res, rej) => sftp.stat(remotePath, (e, s) => (e ? rej(e) : res(s))));
+    if (!st.isFile()) throw Object.assign(new Error('Not a regular file'), { code: 'NOT_FILE' });
+    if (max && st.size > max) throw Object.assign(new Error('Too large'), { code: 'TOO_LARGE', size: st.size });
+    const buf = await new Promise((res, rej) => sftp.readFile(remotePath, (e, b) => (e ? rej(e) : res(b))));
+    return buf;
+  }
+
   async sftpUpload(tabId, localPath, remotePath, onStep) {
     const sftp = await this._getSftp(tabId);
     await new Promise((res, rej) => sftp.fastPut(localPath, remotePath, onStep ? { step: onStep } : {}, (e) => (e ? rej(e) : res())));
     return true;
+  }
+
+  // Who and where the FIRST hop is (user, host), asked on a side channel - never the shell.
+  // A file dropped on a terminal compares it with the shell's own answer: a different host
+  // (or user) means the shell went on with ssh / sudo, and SFTP would land in the wrong place.
+  firstHop(tabId) {
+    return new Promise((resolve) => {
+      const sess = this.sessions.get(tabId);
+      if (!sess || !sess.client) return resolve(null);
+      let out = '';
+      let done = false;
+      const end = (v) => {
+        if (done) return;
+        done = true;
+        clearTimeout(to);
+        resolve(v);
+      };
+      const to = setTimeout(() => end(null), 6000);
+      try {
+        sess.client.exec('printf \'%s\\n%s\\n\' "$(id -un 2>/dev/null || whoami)" "$(hostname 2>/dev/null || uname -n)"', (err, stream) => {
+          if (err) return end(null);
+          stream.on('data', (d) => {
+            if (out.length < 4096) out += d.toString('utf8');
+          });
+          if (stream.stderr) stream.stderr.on('data', () => {});
+          stream.on('close', () => {
+            const l = out.split('\n').map((s) => s.trim());
+            end(l[1] ? { user: l[0], host: l[1] } : null);
+          });
+        });
+      } catch (_) {
+        end(null);
+      }
+    });
+  }
+
+  // A local file TYPED into the shell as base64: 76 characters (57 bytes) a line, each ended
+  // with CR like the Enter key. The remote side is a receiver that reads exactly
+  // ceil(size / 57) lines (renderer: termStreamIn). The channel's backpressure is honoured,
+  // so a slow chain of hops slows this down instead of piling up. On a stop or a read error
+  // the REMAINING lines are sent as "!" - not base64, so the receiver's decoder fails and it
+  // deletes the partial file - because a line left unsent would keep it waiting, and a line
+  // sent after it gave up would reach the shell as a command.
+  async streamBase64(tabId, localPath, expectSize, onStep, stopped) {
+    const sess = this.sessions.get(tabId);
+    if (!sess || !sess.stream) throw new Error('Not connected');
+    const st = fs.statSync(localPath);
+    if (!st.isFile()) throw new Error('Not a file');
+    const lines = Math.ceil(st.size / 57);
+    if (expectSize != null && st.size !== expectSize) throw new Error('The file changed after it was dropped');
+    const stream = sess.stream;
+    const closed = () => new Error('The connection closed');
+    const put = (text) =>
+      new Promise((res, rej) => {
+        if (stream.destroyed || stream.writableEnded) return rej(closed());
+        if (stream.write(text)) return res();
+        const ok = () => {
+          stream.removeListener('close', bad);
+          res();
+        };
+        const bad = () => {
+          stream.removeListener('drain', ok);
+          rej(closed());
+        };
+        stream.once('drain', ok);
+        stream.once('close', bad);
+      });
+    const asLines = (buf) => {
+      const b = buf.toString('base64');
+      let s = '';
+      for (let i = 0; i < b.length; i += 76) s += b.slice(i, i + 76) + '\r';
+      return s;
+    };
+    let sent = 0;
+    let sentLines = 0;
+    let carry = Buffer.alloc(0);
+    const rs = fs.createReadStream(localPath, { highWaterMark: 57 * 1024 });
+    try {
+      for await (const chunk of rs) {
+        if (stopped && stopped()) throw new Error('canceled');
+        const buf = carry.length ? Buffer.concat([carry, chunk]) : chunk;
+        const whole = buf.length - (buf.length % 57);
+        carry = Buffer.from(buf.subarray(whole));
+        if (!whole) continue;
+        if (sent + whole > st.size) throw new Error('The file grew after it was dropped');
+        await put(asLines(buf.subarray(0, whole)));
+        sent += whole;
+        sentLines += whole / 57;
+        if (onStep) onStep(sent, 0, st.size);
+      }
+      if (carry.length) {
+        if (stopped && stopped()) throw new Error('canceled');
+        if (sent + carry.length > st.size) throw new Error('The file grew after it was dropped');
+        await put(asLines(carry));
+        sent += carry.length;
+        sentLines += 1;
+        if (onStep) onStep(sent, 0, st.size);
+      }
+      if (sentLines !== lines) throw new Error('The file shrank after it was dropped');
+      return { bytes: sent, lines };
+    } catch (err) {
+      // Fill up what the receiver still waits for (not when the connection itself is gone).
+      if (!(stream.destroyed || stream.writableEnded)) {
+        let left = lines - sentLines;
+        try {
+          while (left > 0) {
+            const n = Math.min(left, 20000);
+            await put('!\r'.repeat(n));
+            left -= n;
+          }
+        } catch (_) {
+          /* the connection went meanwhile */
+        }
+      }
+      throw err;
+    } finally {
+      rs.destroy();
+    }
   }
 
   async sftpDelete(tabId, p, isDir) {

@@ -55,6 +55,7 @@
       "app-tracker.js",
       "app-store.js",
       "screen-control.js",
+      "embed-host.js",
       "screen-win.cs",
       "tools/**/*",
       "renderer/**/*",

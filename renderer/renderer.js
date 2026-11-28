@@ -309,6 +309,7 @@ const els = {
   setMailBadge: document.getElementById('set-mail-badge'),
   setTmuxOffer: document.getElementById('set-tmux-offer'),
   setWhereAuto: document.getElementById('set-where-auto'),
+  setLoginLinks: document.getElementById('set-login-links'),
   setTmuxReset: document.getElementById('set-tmux-reset'),
   setClipOn: document.getElementById('set-clip-on'),
   setClipSecrets: document.getElementById('set-clip-secrets'),
@@ -1778,6 +1779,7 @@ function broadcastFrom(srcRec, data) {
   if (!broadcastOn || !broadcastEligible(srcRec)) return;
   for (const rec of tabs.values()) {
     if (rec === srcRec || !broadcastEligible(rec)) continue;
+    if (rec._send && rec._send.lockInput) continue; // a file is being typed into it
     if (rec.kind === 'ssh') api.write(rec.id, data);
     else api.ptyWrite(rec.id, data);
   }
@@ -2898,13 +2900,10 @@ function createTab(profile) {
   const fitAddon = new FitAddon.FitAddon();
   term.loadAddon(fitAddon);
   try {
-    // Click a URL in the terminal to open it in a new in-app web tab.
-    // Ctrl/Cmd- or Shift-click opens it in the system browser instead.
+    // Click a URL in the terminal to open it in a new in-app web tab; a sign-in link and
+    // Ctrl/Cmd- or Shift-click open it in the system browser instead (termLinkClick).
     term.loadAddon(
-      new WebLinksAddon.WebLinksAddon((event, uri) => {
-        if (event && (event.ctrlKey || event.metaKey || event.shiftKey)) api.openExternal(uri);
-        else createWebTab(uri);
-      })
+      new WebLinksAddon.WebLinksAddon((event, uri) => termLinkClick(id, event, uri))
     );
   } catch (_) {
     /* web links optional */
@@ -2927,6 +2926,11 @@ function createTab(profile) {
   attachTermPageWheel(paneEl, id);
 
   term.onData((data) => {
+    // A file is being typed into the shell: a keystroke now would land in the file.
+    if (rec._send && rec._send.lockInput) {
+      if (data === '\x03') rec._send.cancel();
+      return;
+    }
     leaveCopyModeIfParked(rec, data); // tmux copy-mode: q first, so this keystroke lands as input
     tmuxNoteTyping(rec); // typing puts the tmux card away
     api.write(id, data);
@@ -3036,18 +3040,17 @@ function createTab(profile) {
     }
   });
 
-  // Drop files on the terminal → upload to this connection (capture preempts xterm).
+  // Drop files on the terminal → to wherever its shell is (capture preempts xterm).
   paneEl.addEventListener('dragover', (e) => e.preventDefault(), true);
   paneEl.addEventListener(
     'drop',
     async (e) => {
-      const paths = pathsFromDrop(e);
-      if (!paths.length) return;
+      const files = dropFilesFrom(e);
+      if (!files.length) return;
       e.preventDefault();
       e.stopPropagation();
       if (activeTabId !== id) activateTab(id);
-      if (!sftpOpen) openSftp();
-      await uploadDropped(tabs.get(id), paths);
+      await termDropFiles(tabs.get(id), files);
     },
     true
   );
@@ -3137,10 +3140,7 @@ function createLocalTab(opts) {
   term.loadAddon(fitAddon);
   try {
     term.loadAddon(
-      new WebLinksAddon.WebLinksAddon((event, uri) => {
-        if (event && (event.ctrlKey || event.metaKey || event.shiftKey)) api.openExternal(uri);
-        else createWebTab(uri);
-      })
+      new WebLinksAddon.WebLinksAddon((event, uri) => termLinkClick(id, event, uri))
     );
   } catch (_) {
     /* optional */
@@ -3641,6 +3641,7 @@ function activateTab(id) {
     else if (splitSlots[focusedSlot]) splitSlots[focusedSlot].tabId = id;
   }
   applySplitLayout();
+  if (typeof embedSync === 'function') embedSync(); // an app window follows its tab at once, not on the next tick
   if (rec.kind !== 'web') closeWebFind(); // the find bar belongs to the web tab it was opened on
   if (rec.kind === 'slack') clearUnread(rec);
   clearTabAttention(rec);
@@ -3663,7 +3664,7 @@ function activateTab(id) {
     } else if (rec.kind === 'mail') {
       mailOnShow();
     } else if (tabKinds[rec.kind]) {
-      tabKinds[rec.kind].onShow(); // a canvas could not be measured while the tab was hidden
+      tabKinds[rec.kind].onShow(rec); // a canvas could not be measured while the tab was hidden
     }
   });
   persistActiveTab();
@@ -3761,7 +3762,7 @@ function closeTab(id) {
   if (wasLocal) persistTabOrder();
   if (wasDeck) persistTabOrder();
   if (wasGame) {
-    wasGame.onClose(); // stop workers and timers, free a WebGL context
+    wasGame.onClose(rec); // stop workers and timers, free a WebGL context
     persistTabOrder();
   }
   if (wasMail) {
@@ -4292,6 +4293,17 @@ function termCursorHidden(term) {
     return false;
   }
 }
+// The rows around the cursor: one screen up, a few down.
+function termScreenText(rec) {
+  const buf = rec.term.buffer.active;
+  const y = buf.baseY + buf.cursorY;
+  let screen = '';
+  for (let k = Math.max(0, y - rec.term.rows); k <= Math.min(buf.length - 1, y + 3); k++) {
+    const l = buf.getLine(k);
+    if (l) screen += l.translateToString(true) + '\n';
+  }
+  return screen;
+}
 function termAtShellPrompt(rec) {
   if (!rec || !rec.term || rec.status !== 'connected') return false;
   try {
@@ -4299,17 +4311,27 @@ function termAtShellPrompt(rec) {
     if (buf.type !== 'normal') return false; // vim, less, tmux's own screen
     if (termCursorHidden(rec.term)) return false; // a program draws its own cursor
     if (Date.now() - (rec._lastDataAt || 0) < 400) return false; // still printing
-    const y = buf.baseY + buf.cursorY;
-    let screen = '';
-    for (let k = Math.max(0, y - rec.term.rows); k <= Math.min(buf.length - 1, y + 3); k++) {
-      const l = buf.getLine(k);
-      if (l) screen += l.translateToString(true) + '\n';
-    }
-    if (TERM_PROGRAM_MARKS.test(screen)) return false; // Claude Code is on screen
+    if (TERM_PROGRAM_MARKS.test(termScreenText(rec))) return false; // Claude Code is on screen
     return presetLineState(presetCursorText(rec, false)) === 'prompt';
   } catch (_) {
     return false;
   }
+}
+// Who holds the terminal, for an action the USER started (grab, upload, browse a folder):
+// null = nothing we can see, so typing a question is fine; else a name for the message.
+// Softer than termAtShellPrompt on purpose - an unusual prompt must not block a download - but
+// it refuses what is positively a program. The grab used to check only for the alternate
+// screen, and typed its `wc -c` into Claude Code's input box (the user saw it arrive there).
+function termHeldBy(rec) {
+  if (!rec || !rec.term) return 'nothing';
+  try {
+    if (rec.term.buffer.active.type !== 'normal') return 'a full-screen program';
+    if (TERM_PROGRAM_MARKS.test(termScreenText(rec))) return 'Claude Code';
+    if (termCursorHidden(rec.term)) return 'a program';
+  } catch (_) {
+    /* unreadable - fall through */
+  }
+  return null;
 }
 function inBandBusy(rec) {
   return !!(rec && (rec._grab || rec._send || rec._probe || rec._size || rec._ask));
@@ -4433,6 +4455,9 @@ function beginGrab(rec, filePath, opts) {
   // Another real transfer is a conflict worth reporting; a probe or a size resync is
   // just something to wait a moment for.
   if (rec._grab || rec._send) return status('Another transfer is already running on this tab…', 'warn');
+  // A program has the terminal: the question would be typed into IT. Over SFTP instead.
+  const held = termHeldBy(rec);
+  if (held) return grabBySftp(rec, filePath, opts, status, held);
   if (rec._probe || rec._size || rec._ask) {
     status('Waiting for the terminal…', '');
     return whenInBandFree(
@@ -4442,6 +4467,42 @@ function beginGrab(rec, filePath, opts) {
     );
   }
   grabInSlices(rec, filePath, opts, status);
+}
+
+// The grab while a program holds the terminal: the file comes over the SSH connection's own
+// SFTP channel, from the FIRST hop. Only for an absolute path (a relative one would be read
+// from the home folder, not the program's), and not when where-am-I knows the shell went on
+// to another host - the same path there may be a different file.
+const hostShort = (h) => String(h || '').split('.')[0].toLowerCase();
+async function grabBySftp(rec, filePath, opts, status, held) {
+  const name = filePath.split('/').pop() || 'download';
+  const cant = (why) =>
+    status(held + ' has this terminal, so Cockpit cannot ask the shell' + (why ? ' - ' + why : '') + '. Leave it (or use another tab) and try again.', 'err');
+  if (rec.kind !== 'ssh' || rec.status !== 'connected') return cant('');
+  if (!filePath.startsWith('/')) return cant('and a relative path cannot be found without it; give the full path');
+  rec._grab = { sftp: true };
+  try {
+    status('Fetching ' + name + ' over the connection (' + held + ' has the terminal)…', '');
+    const [hop, r] = await Promise.all([api.sshFirstHop(rec.id).catch(() => null), api.sftpReadFile(rec.id, filePath, 90000000)]);
+    const there = rec.where && rec.where.host;
+    if (hop && there && hostShort(hop.host) !== hostShort(there)) {
+      return cant('and the file would come from ' + hop.host + ', not from ' + there + ' where the shell is');
+    }
+    if (!r || !r.ok) {
+      const c = r && r.code;
+      if (c === 'ENOENT') return cant('and ' + name + ' is not on ' + ((hop && hop.host) || 'the first host') + ' (it may be further along an ssh chain)');
+      if (c === 'EACCES') return status('No permission to read ' + name + ' on ' + ((hop && hop.host) || 'the host') + '.', 'err');
+      if (c === 'TOO_LARGE') return status(name + ' is ' + fmtBytes(r.size) + ' - use the Files (SFTP) panel.', 'err');
+      if (c === 'NOT_FILE') return status(filePath + ' is not a file.', 'err');
+      return cant('and SFTP failed: ' + ((r && r.error) || 'no answer'));
+    }
+    rec._grab = null;
+    onGrabFinished(name, { rc: 0, b64: r.b64, want: r.size }, opts, rec);
+  } catch (err) {
+    cant('and SFTP failed: ' + ((err && err.message) || err));
+  } finally {
+    if (rec._grab && rec._grab.sftp) rec._grab = null;
+  }
 }
 
 async function grabInSlices(rec, filePath, opts, status) {
@@ -5543,6 +5604,7 @@ api.onData(({ tabId, data }) => {
       const text = streamDecode(rec, u8); // ssh: latin1 bytes -> UTF-8 text (history + recorder)
       captureStream(rec, text);
       if (rec._presetRun) presetFeed(rec, text); // a preset waiting for some text
+      loginWatch(rec, text); // a sign-in link: the card
     }
     // The quiet conversations - a send, a where-am-I, a size resync - all swallow
     // their own echo and output; only the grab writes a note in place of it.
@@ -5560,6 +5622,164 @@ api.onData(({ tabId, data }) => {
     detectCommandDone(rec, data);
   }
 });
+
+// --- Sign-in links (Claude Code's login, any OAuth sign-in) go to the SYSTEM browser ---
+// On a server Claude Code cannot open a browser, so it prints the URL ("Browser didn't open? Use
+// the url below to sign in"). A plain click opened it in an in-app web tab, where you are not
+// signed in and Google refuses embedded browsers. A sign-in link now opens in the system browser,
+// and in an SSH tab a card offers it as soon as it appears - it never opens by itself (any program
+// can print a link). Not in local tabs: there Claude Code opens the browser itself and prints the
+// URL anyway. Claude Code's own hosts are named (from its build); anything else counts when it is
+// an OAuth request (response_type + client_id). Setting `loginLinks`.
+let loginLinks = true;
+const LOGIN_CLAUDE = [
+  [/^(?:www\.)?claude\.com$/, /^\/cai\/oauth\/authorize\/?$/],
+  [/^claude\.ai$/, /^\/oauth\/authorize\/?$/],
+  [/^platform\.claude\.com$/, /^\/oauth\/authorize\/?$/],
+  [/^console\.anthropic\.com$/, /^\/oauth\/authorize\/?$/],
+];
+const LOGIN_CARD_MS = 10 * 60 * 1000;
+// URL characters: no space, quote, bracket or box-drawing line (a URL inside an Ink box).
+const TERM_URL_RE = /https?:\/\/[^\s"'<>`─-╿]+/g;
+const TERM_URL_RUN = /^[^\s"'<>`─-╿]+/;
+// { claude, host, complete } or null. `complete` = the OAuth parameters are there: a URL cut off
+// at the end of a row still names the Claude path, but would not log anyone in.
+function loginUrlInfo(raw) {
+  let u;
+  try {
+    u = new URL(String(raw || ''));
+  } catch (_) {
+    return null;
+  }
+  if (u.protocol !== 'https:' && u.protocol !== 'http:') return null;
+  const host = u.hostname.toLowerCase();
+  const claude = u.protocol === 'https:' && LOGIN_CLAUDE.some(([h, p]) => h.test(host) && p.test(u.pathname));
+  const oauth = u.searchParams.has('response_type') && u.searchParams.has('client_id');
+  if (!claude && !oauth) return null;
+  return { claude, host, complete: oauth };
+}
+// The URLs in the last `rows` rows, a URL broken over rows put back together. xterm flags its own
+// wraps; a remote that breaks at the width itself (Ink does, for a long URL) sends real newlines,
+// so a URL that runs to the end of a (nearly) full row continues on the next one - as long as
+// that row starts with URL characters.
+function termUrls(term, rows) {
+  const b = term.buffer.active;
+  const cols = term.cols;
+  const lines = [];
+  for (let y = Math.max(0, b.length - rows); y < b.length; y++) {
+    const l = b.getLine(y);
+    if (!l) continue;
+    const t = l.translateToString(true);
+    if (l.isWrapped && lines.length) {
+      lines[lines.length - 1].text += t;
+      lines[lines.length - 1].last = t.length;
+    } else lines.push({ text: t, last: t.length });
+  }
+  const out = [];
+  for (let i = 0; i < lines.length; i++) {
+    const text = lines[i].text.replace(/\s+$/, '');
+    const ms = [...text.matchAll(TERM_URL_RE)];
+    let j = i;
+    ms.forEach((m, k) => {
+      let url = m[0];
+      if (k === ms.length - 1 && m.index + url.length === text.length) {
+        while (lines[j].last >= cols - 4 && j + 1 < lines.length) {
+          const next = lines[j + 1].text.trim();
+          const run = TERM_URL_RUN.exec(next);
+          if (!run) break;
+          url += run[0];
+          j++;
+          if (run[0].length !== next.length) break; // the URL ended inside this row
+        }
+      }
+      out.push(url.replace(/[.,;:)\]}>]+$/, ''));
+    });
+    i = j;
+  }
+  return out;
+}
+// A click on a link in a terminal (both kinds). Ctrl / Shift = system browser, as before. A link
+// cut at the row end is only its first row to the link addon: the whole URL is looked up first.
+function termLinkClick(id, event, uri) {
+  if (event && (event.ctrlKey || event.metaKey || event.shiftKey)) return api.openExternal(uri);
+  const rec = tabs.get(id);
+  if (loginLinks && rec && rec.term) {
+    let full = uri;
+    if (loginUrlInfo(uri) || uri.length >= rec.term.cols - 8)
+      full = termUrls(rec.term, 1000).filter((u) => u.startsWith(uri)).sort((a, b) => b.length - a.length)[0] || uri;
+    if (loginUrlInfo(full)) return loginOpen(rec, full);
+  }
+  createWebTab(uri);
+}
+// Called from the ssh data router with the decoded text: cheap test per chunk, then at most one
+// look at the screen per 400 ms (Ink redraws the login screen with its spinner many times a second).
+function loginWatch(rec, text) {
+  if (!loginLinks || !text || rec._loginScanT || rec.kind !== 'ssh') return;
+  if (!/oauth|authorize|response_type=/i.test(text)) return;
+  rec._loginScanT = setTimeout(() => {
+    rec._loginScanT = null;
+    loginScan(rec);
+  }, 400);
+}
+function loginScan(rec) {
+  if (!tabs.has(rec.id) || !rec.term || !rec.paneEl) return;
+  const found = termUrls(rec.term, 80).filter((u) => {
+    const i = loginUrlInfo(u);
+    return i && i.complete;
+  });
+  if (!found.length) return;
+  const url = found[found.length - 1];
+  rec._loginSeen = rec._loginSeen || new Set();
+  if (rec._loginSeen.has(url)) return; // shown once; a dismissed card stays dismissed
+  rec._loginSeen.add(url);
+  loginShowCard(rec, url);
+}
+function loginOpen(rec, url) {
+  api.openExternal(url);
+  const info = loginUrlInfo(url);
+  logEvent('system', { title: '🔑 Sign-in link opened in the browser', detail: info ? info.host : '' });
+  const card = rec && rec._loginCard;
+  if (!card) return;
+  card.classList.add('done');
+  card.querySelector('.lc-note').textContent =
+    'Opened in your browser.' + (info && info.claude ? ' When the page shows a code, paste it here.' : '');
+  card.querySelector('.lc-open').textContent = 'Open again';
+  clearTimeout(card._t);
+  card._t = setTimeout(() => rec._loginCard === card && loginClose(rec), 20000);
+}
+function loginClose(rec) {
+  if (rec && rec._loginCard) {
+    clearTimeout(rec._loginCard._t);
+    rec._loginCard.remove();
+    rec._loginCard = null;
+  }
+}
+function loginShowCard(rec, url) {
+  loginClose(rec);
+  const info = loginUrlInfo(url);
+  const card = document.createElement('div');
+  card.className = 'login-card';
+  card.innerHTML =
+    '<div class="lc-head"><span>🔑 <b>' + (info.claude ? 'Claude login' : 'Sign-in link') + '</b></span>' +
+    '<button class="mail-x" data-lc="close" title="Not now">✕</button></div>' +
+    '<div class="lc-host">' + escapeHtml(info.host) + '</div>' +
+    '<div class="lc-note">Opens in your system browser, where you are signed in.</div>' +
+    '<div class="lc-row"><button class="mail-btn lc-open" data-lc="open">Open in browser</button>' +
+    '<button class="mail-btn" data-lc="copy">Copy link</button></div>';
+  card.addEventListener('click', (e) => {
+    const b = e.target.closest('[data-lc]');
+    if (!b) return;
+    if (b.dataset.lc === 'close') loginClose(rec);
+    else if (b.dataset.lc === 'copy') {
+      api.clipboardWrite(url);
+      b.textContent = '✓ Copied';
+    } else loginOpen(rec, url);
+    focusTerm(rec); // the code it shows goes into this terminal next
+  });
+  rec.paneEl.appendChild(card);
+  rec._loginCard = card;
+  card._t = setTimeout(() => rec._loginCard === card && loginClose(rec), LOGIN_CARD_MS);
+}
 
 // --- Detect Claude Code prompts in terminal output and flag the tab ---
 let claudeWatch = true;
@@ -6034,6 +6254,11 @@ window.addEventListener('keydown', (e) => {
       e.preventDefault();
       openWebFind();
     }
+  } else if (e.key === 'F5' && !e.altKey && activeTabId && (tabs.get(activeTabId) || {}).kind === 'mail') {
+    // F5 = refresh the Mail tab, also when the focus is not inside the mail pane (its own
+    // handler takes the key first when it is, and from the message frames).
+    e.preventDefault();
+    if (!e.repeat) mailDo('refresh');
   } else if (e.ctrlKey && !e.altKey && e.key.toLowerCase() === 'r') {
     // Reload the active web tab; ignore for SSH/Slack (Ctrl+R is reverse-search there).
     const rec = activeTabId ? tabs.get(activeTabId) : null;
@@ -6339,16 +6564,41 @@ els.webFindClose.addEventListener('click', closeWebFind);
 // Mini-cockpit (PiP): push a small glance payload to the floating window.
 // ---------------------------------------------------------------------------
 let pipEnabled = true;
-function nextTimedEvent() {
-  if (!googleConnected) return null;
+// Timed events from 15 min ago on, earliest first, `t` = start in ms.
+function timedMeetings() {
   const now = Date.now();
-  const timed = upcomingEvents
+  return upcomingEvents
     .filter((e) => !e.allDay && e.start)
-    .map((e) => ({ summary: e.summary, t: Date.parse(e.start), meetLink: e.meetLink || '' }))
+    .map((e) => ({ ...e, t: Date.parse(e.start) }))
     .filter((e) => e.t > now - 15 * 60000)
     .sort((a, b) => a.t - b.t);
+}
+// The meetings that start with `first` (within a minute): two calls in one slot both get a Join,
+// not just the one that sorted first.
+const MEET_SAME_MS = 60000;
+function meetingsWith(first, list) {
+  return list.filter((e) => Math.abs(e.t - first.t) < MEET_SAME_MS);
+}
+// One Join per call: the same call can sit in two events (an invite and your own copy).
+function meetingJoins(list) {
+  const seen = new Set();
+  return list
+    .filter((e) => e.meetLink && !seen.has(e.meetLink) && seen.add(e.meetLink))
+    .map((e) => ({ summary: e.summary || 'Meeting', url: e.meetLink }));
+}
+function nextTimedEvent() {
+  if (!googleConnected) return null;
+  const timed = timedMeetings();
   const n = timed[0];
-  return n ? { summary: n.summary, startMs: n.t, meetLink: n.meetLink } : null;
+  if (!n) return null;
+  const group = meetingsWith(n, timed);
+  return {
+    summary: n.summary,
+    startMs: n.t,
+    meetLink: n.meetLink || '',
+    names: group.map((e) => e.summary || 'Meeting'),
+    joins: meetingJoins(group),
+  };
 }
 function sendPipUpdate() {
   if (!pipEnabled) return;
@@ -6959,7 +7209,7 @@ function tabKey(rec) {
   if (rec.kind === 'notes') return 'notes';
   if (rec.kind === 'deck') return 'deck';
   if (rec.kind === 'mail') return 'mail';
-  if (tabKinds[rec.kind]) return rec.kind; // one tab per game
+  if (tabKinds[rec.kind]) return tabKinds[rec.kind].key ? tabKinds[rec.kind].key(rec) : rec.kind; // one tab per game, unless the kind says
   return rec.kind + ':' + rec.id;
 }
 
@@ -7008,7 +7258,9 @@ function persistTabOrder() {
     } else if (rec.kind === 'mail') {
       entry = { kind: 'mail' };
     } else if (tabKinds[rec.kind]) {
-      entry = { kind: rec.kind };
+      // a kind with several tabs saves what each one needs to come back (embed.js)
+      const extra = tabKinds[rec.kind].save ? tabKinds[rec.kind].save(rec) : {};
+      entry = extra ? Object.assign({}, extra, { kind: rec.kind }) : null;
     }
     if (!entry) continue;
     if (rec.customTitle) entry.title = rec.customTitle; // remember a manual rename
@@ -7547,6 +7799,7 @@ async function openSettings() {
   els.setMailBadge.checked = mailTabBadge;
   els.setTmuxOffer.checked = tmuxOffer;
   els.setWhereAuto.checked = whereAuto;
+  els.setLoginLinks.checked = loginLinks;
   screenSettingsRender();
   els.setTmuxReset.classList.toggle('hidden', !tmuxNeverHosts.length);
   els.setTmuxReset.textContent = 'ask again on ' + tmuxNeverHosts.length + ' host' + (tmuxNeverHosts.length === 1 ? '' : 's');
@@ -7735,6 +7988,11 @@ els.setMailLearn.addEventListener('change', () => {
 els.setWhereAuto.addEventListener('change', () => {
   whereAuto = els.setWhereAuto.checked;
   api.saveSettings({ whereAuto });
+});
+els.setLoginLinks.addEventListener('change', () => {
+  loginLinks = els.setLoginLinks.checked;
+  api.saveSettings({ loginLinks });
+  if (!loginLinks) for (const r of tabs.values()) loginClose(r);
 });
 els.setTmuxOffer.addEventListener('change', () => {
   tmuxOffer = els.setTmuxOffer.checked;
@@ -10573,6 +10831,211 @@ async function uploadDropped(rec, paths) {
     els.sftpStatus.textContent = 'Upload failed: ' + r.error;
     xferEnd(rec.id, 'up', false, 'Upload failed: ' + r.error);
   }
+  return r;
+}
+
+// ---- Files dropped on an SSH terminal: to where the SHELL is ----
+// SFTP is bound to the first hop. A tab that went on with `ssh other` (or sudo, or into a
+// container) put every dropped file into the FIRST host's home - not where the user was.
+// So a drop asks the shell who and where it is (one in-band question) and the connection
+// who its first hop is (a side channel). Same user and host: SFTP, into the shell's own
+// folder. Anything else: the file is typed into the shell (termStreamIn). A shell that is
+// not at its prompt (a program runs) cannot be asked; that keeps the old SFTP path, and the
+// note in the terminal says where the file went and why.
+const DROP_INBAND_MAX = 100 * 1024 * 1024;
+function dropFilesFrom(e) {
+  const dt = e && e.dataTransfer;
+  if (!dt) return [];
+  const items = Array.from(dt.items || []).filter((it) => it.kind === 'file');
+  return Array.from(dt.files || [])
+    .map((f, i) => {
+      let dir = false;
+      try {
+        const en = items[i] && items[i].webkitGetAsEntry && items[i].webkitGetAsEntry();
+        dir = !!(en && en.isDirectory);
+      } catch (_) {
+        /* no entry API: treat as a file */
+      }
+      return { path: f.path, name: f.name, size: f.size, dir };
+    })
+    .filter((f) => f.path);
+}
+function dropNote(rec, text, bad) {
+  if (rec && rec.term) writeToTerm(rec, '\r\n\x1b[' + (bad ? '31' : '2') + 'm[' + text + ']\x1b[0m\r\n');
+}
+// Where the shell is, as { user, host, cwd }, or null when it does not answer.
+async function termShellWhere(rec) {
+  const a = await inBandAsk(rec, 'printf \'%s\\n%s\\n%s\' "$(id -un 2>/dev/null || whoami)" "$(hostname 2>/dev/null || uname -n)" "$PWD"', 8000);
+  if (a == null) return null;
+  const l = String(a).split('\n').map((s) => s.trim());
+  return l[1] && l[2] ? { user: l[0], host: l[1], cwd: l[2] } : null;
+}
+function sameHostName(a, b) {
+  const s = (x) => String(x || '').trim().toLowerCase().split('.')[0];
+  return !!a && s(a) === s(b);
+}
+async function termDropFiles(rec, files) {
+  if (!rec || rec.kind !== 'ssh' || !files || !files.length) return;
+  const hop1Name = rec.profile ? rec.profile.name || rec.profile.host : 'the first host';
+  const bySftp = async (dir, why) => {
+    if (dir) rec.sftpCwd = dir; // BEFORE opening: its listing would answer for the old folder
+    if (!sftpOpen) openSftp();
+    const r = await uploadDropped(rec, files.map((f) => f.path));
+    if (r && r.ok) dropNote(rec, 'sent ' + r.uploaded.join(', ') + ' to ' + hop1Name + ':' + (dir || 'home') + ' by SFTP' + (why ? ' - ' + why : ''));
+    else dropNote(rec, 'upload failed: ' + ((r && r.error) || 'unknown'), true);
+    return r;
+  };
+  if (rec.status !== 'connected') return dropNote(rec, 'not connected - nothing was sent', true);
+  if (rec._grab || rec._send) return dropNote(rec, 'this terminal is busy with another transfer', true);
+  if (!termAtShellPrompt(rec) || rec._presetRun) {
+    return bySftp(null, 'a program is running in this terminal, so it could not be asked where it is');
+  }
+  if (inBandBusy(rec)) {
+    const free = await new Promise((r) => whenInBandFree(rec, () => r(true), () => r(false)));
+    if (!free) return dropNote(rec, 'the terminal is busy with another in-band command - try again', true);
+  }
+  const [here, hop1] = await Promise.all([termShellWhere(rec), rec._hop1 ? Promise.resolve(rec._hop1) : api.sshFirstHop(rec.id).catch(() => null)]);
+  if (hop1) rec._hop1 = hop1;
+  if (!here) return bySftp(null, 'the shell did not say where it is');
+  const same = hop1 && sameHostName(hop1.host, here.host) && hop1.user === here.user;
+  if (same) {
+    const r = await bySftp(here.cwd, '');
+    if (r && r.ok) return;
+    // e.g. a folder only the shell's user may write to: the shell itself can
+    dropNote(rec, 'trying through the terminal instead');
+  }
+  const where = here.host + ':' + here.cwd;
+  const sendable = [];
+  for (const f of files) {
+    if (f.dir) dropNote(rec, f.name + ' is a folder - only files can go through a terminal (zip it first)', true);
+    else if (f.size > DROP_INBAND_MAX) {
+      dropNote(rec, f.name + ' is ' + fmtBytes(f.size) + ' - more than ' + fmtBytes(DROP_INBAND_MAX) + ' is too much to type through a terminal. Use scp from ' + hop1Name + '.', true);
+    } else sendable.push(f);
+  }
+  for (const [i, f] of sendable.entries()) {
+    const ok = await termStreamIn(rec, f, i, sendable.length, where);
+    if (!ok) break;
+  }
+}
+// The receiver: ONE command typed at the prompt (sh -c, so fish and tcsh run it too; a leading
+// space keeps it out of most shells' history). It switches the echo off, says READY, reads
+// exactly ceil(size / 57) lines into the decoder and reports rc, size and the name it chose
+// (an existing file is never overwritten: "name (1).ext"). Only after READY does main start
+// typing, so nothing can land in the shell's own line editor. A decoder that fails leaves
+// `cat` to swallow the rest of the lines - otherwise they would reach the shell as commands -
+// and a failed file is deleted. Echo comes back on in an EXIT trap, also after Ctrl+C.
+function termStreamCmd(f, tok, readyLit, endLit) {
+  const dot = f.name.lastIndexOf('.');
+  const stem = dot > 0 ? f.name.slice(0, dot) : f.name;
+  const ext = dot > 0 ? f.name.slice(dot) : '';
+  const lines = Math.ceil(f.size / 57);
+  const script = [
+    "trap 'stty echo 2>/dev/null' EXIT",
+    "trap 'exit 130' INT TERM HUP",
+    'stty -echo 2>/dev/null',
+    'if base64 -d </dev/null >/dev/null 2>&1; then d="base64 -d"; else d="base64 -D"; fi',
+    's=' + shQuote(stem) + '; x=' + shQuote(ext) + '; f="$s$x"; i=1',
+    'while [ -e "$f" ]; do f="$s ($i)$x"; i=$((i+1)); done',
+    "printf '\\n%s\\n' " + readyLit,
+    'head -n ' + lines + ' | { tr -d \'\\r\' | $d > "$f" 2>/dev/null; r=$?; cat >/dev/null; exit $r; }',
+    'rc=$?',
+    '[ "$rc" -eq 0 ] || rm -f "$f"',
+    "printf '\\n%s %s %s %s\\n' " + endLit + ' "$rc" "$(wc -c < "$f" 2>/dev/null || echo -1)" "$f"',
+  ].join('; ');
+  return ' sh -c ' + shQuote(script);
+}
+function termStreamIn(rec, f, index, count, where) {
+  return new Promise((resolve) => {
+    const tok = 'R' + Math.random().toString(36).slice(2, 12).toUpperCase().replace(/[^A-Z0-9]/g, '') + 'R';
+    const readyMark = '::R5' + tok + '::';
+    const endMark = '::E5' + tok + '::';
+    // Split so the resolved markers never appear in the echoed command line.
+    const readyLit = "'::R5''" + tok + "::'";
+    const endLit = "'::E5''" + tok + "::'";
+    const st = {
+      done: false,
+      ready: false,
+      pumped: false,
+      canceled: false,
+      lockInput: true,
+      all: '',
+      timer: null,
+      feed(text) {
+        if (this.done) return text;
+        this.all += text;
+        if (!this.ready) {
+          const i = this.all.indexOf(readyMark);
+          if (i === -1) {
+            if (this.all.length > 16384) this.all = this.all.slice(-4096);
+            return ''; // the echoed command
+          }
+          this.ready = true;
+          this.all = this.all.slice(i + readyMark.length);
+          this.pump();
+        }
+        const j = this.all.indexOf(endMark);
+        if (j === -1) {
+          if (this.all.length > 65536) this.all = this.all.slice(-4096);
+          return '';
+        }
+        const after = inBandClean(this.all.slice(j + endMark.length));
+        const nl = after.indexOf('\n');
+        const m = /^\s*(-?\d+)\s+(-?\d+)\s+(.*)$/.exec(nl === -1 ? after : after.slice(0, nl));
+        this.finish(m ? { rc: +m[1], bytes: +m[2], name: m[3].trim() } : null, '');
+        const rest = this.all.slice(j + endMark.length);
+        const k = rest.indexOf('\n');
+        return k === -1 ? '' : rest.slice(k + 1); // the prompt
+      },
+      pump() {
+        clearTimeout(this.timer);
+        api.sshStreamIn(rec.id, f.path, f.size, index, count).then((r) => {
+          this.pumped = true;
+          if (this.done) return;
+          if (!r || !r.ok) this.pumpError = (r && r.error) || 'unknown';
+          // the decoder needs a moment for the last lines; a minute is plenty
+          this.timer = setTimeout(() => this.finish(null, 'timeout'), 60000);
+        });
+      },
+      cancel() {
+        if (this.done || this.canceled) return;
+        this.canceled = true;
+        if (this.ready) api.sshStreamStop(rec.id); // main fills up the lines; the receiver gives up
+        else this.finish(null, 'canceled');
+      },
+      finish(res, why) {
+        if (this.done) return;
+        this.done = true;
+        this.lockInput = false;
+        clearTimeout(this.timer);
+        if (rec._send === this) rec._send = null;
+        const ok = !why && res && res.rc === 0 && res.bytes === f.size;
+        if (ok) {
+          dropNote(rec, 'sent ' + f.name + ' (' + fmtBytes(f.size) + ') to ' + where.replace(/\/?$/, '/') + res.name);
+          xferEnd(rec.id, 'up', true, 'Sent ' + res.name + ' to ' + where);
+        } else {
+          let msg;
+          if (this.canceled) msg = 'stopped - ' + f.name + ' was not saved';
+          else if (why === 'timeout') msg = f.name + ': no answer from the shell - it may still be reading. Press Enter a few times if the prompt does not come back';
+          else if (this.pumpError) msg = f.name + ' could not be sent: ' + this.pumpError;
+          else if (!res) msg = f.name + ': the shell answered, but the result could not be read';
+          else if (res.rc !== 0) msg = f.name + ' failed on the host (exit ' + res.rc + ') - is base64 there?';
+          else msg = f.name + ' arrived as ' + res.bytes + ' bytes, expected ' + f.size;
+          dropNote(rec, msg, true);
+          xferEnd(rec.id, 'up', false, msg);
+        }
+        resolve(ok);
+      },
+    };
+    // Before READY: a shell that never runs the command (not a POSIX world after all).
+    st.timer = setTimeout(() => {
+      st.finish(null, 'timeout');
+      if (!st.ready) api.write(rec.id, '\x03'); // whatever it is doing with our line, drop it
+    }, 20000);
+    rec._send = st;
+    xferStart(rec.id, 'up');
+    dropNote(rec, 'sending ' + f.name + ' (' + fmtBytes(f.size) + ') to ' + where + ' through this terminal - Ctrl+C stops it');
+    api.write(rec.id, termStreamCmd(f, tok, readyLit, endLit) + '\r');
+  });
 }
 
 // ---- transfer progress (SFTP up / down) ----
@@ -10774,6 +11237,12 @@ async function sendB64InBand(rec, file) {
   // something to wait a moment for (a freshly opened terminal runs one 1.5 s in).
   if (rec._grab || rec._send) {
     writeToTerm(rec, '\r\n\x1b[2m[this terminal is busy with another transfer]\x1b[0m\r\n');
+    return false;
+  }
+  // Typing base64 into a program (Claude Code) would send it there as input.
+  const held = termHeldBy(rec);
+  if (held) {
+    writeToTerm(rec, '\r\n\x1b[31m[' + held + ' has this terminal - leave it, then send the file again]\x1b[0m\r\n');
     return false;
   }
   if (inBandBusy(rec)) {
@@ -11486,7 +11955,7 @@ const ackedEvents = new Set();
 const notifiedEvents = new Set();
 const poppedAlerts = new Set(); // events we've already raised the window for
 const bbLoggedMeetings = new Set(); // meetings already recorded in the Black Box
-let currentAlertId = null;
+let currentAlertIds = []; // the meetings the popup / flashing chip is about right now
 let gmailTimer = null;
 let eventsTimer = null;
 let tickTimer = null;
@@ -11817,7 +12286,7 @@ const MAIL_KEY_HELP = [
   ['; / :', 'expand / collapse every message'],
   ['g then i u s t a d', 'go to Inbox, Unread, Starred, Sent, All mail, Drafts'],
   ['g then l', 'pick a label'],
-  ['Ctrl+R / Shift+N', 'refresh: read the list and the open conversation again'],
+  ['F5 / Ctrl+R / Shift+N', 'refresh: read the list and the open conversation again'],
   ['Shift+D', '🤖 agent reply (the fast AI reply when no agent is set up)'],
   ['Ctrl+J', 'write it with AI (while writing; your words are the brief)'],
   ['r / a / f', 'reply / reply all / forward'],
@@ -11881,7 +12350,7 @@ function createMailTab(opts) {
     '<div class="mail-views"></div>' +
     '<select class="mail-labels" title="Show a label"></select>' +
     '<span class="mail-spacer"></span>' +
-    '<button class="mail-btn" data-act="refresh" title="Refresh: read the mail again (Ctrl+R)">⟳</button>' +
+    '<button class="mail-btn" data-act="refresh" title="Refresh: read the mail again (F5 or Ctrl+R)">⟳</button>' +
     '<button class="mail-btn" data-act="snippets" title="Snippets and quick replies">✂</button>' +
     '<button class="mail-btn mail-fontbtn" data-act="font" title="Mail text: font, weight and size">Aa</button>' +
     '<button class="mail-btn mail-primary" data-act="compose" title="Compose (c)">✏ Compose</button>' +
@@ -12004,6 +12473,12 @@ function mailWire(rec) {
     mailCatHint(b, b.dataset.cat);
   });
   p.querySelector('.mail-list').addEventListener('scroll', mailAutoMore, { passive: true });
+  p.querySelector('.mail-list').addEventListener('contextmenu', (e) => {
+    const row = e.target.closest('.mail-row');
+    if (!row) return;
+    e.preventDefault();
+    mailRowMenu(e, +row.dataset.i);
+  });
   p.querySelector('.mail-list').addEventListener('click', (e) => {
     if (e.target.closest('[data-act="settings"]')) return openSettings();
     if (e.target.closest('.mail-more')) return mailLoad(true);
@@ -12700,18 +13175,31 @@ async function mailOpenThread(id) {
   // Opening reads it, as in Gmail.
   if (mbox.thread.messages.some((m) => (m.labelIds || []).includes('UNREAD'))) mailSetFlag(id, 'UNREAD', false, true);
 }
-// Refresh (the button, Ctrl+R, Shift+N): ask Gmail again. The list is loaded afresh, and so is
-// the OPEN conversation - a reply that arrived while you were reading it used to show only
-// after closing and opening it again. It is redrawn only when its messages changed: a redraw
-// reloads every mail frame (loaded images, a translation), so an unchanged one is left
+// Refresh (the button, F5, Ctrl+R, Shift+N): ask Gmail again, then go to the TOP - the list
+// scrolled up, the first conversation selected and opened (the user asked for that: a refresh
+// is "what is new", and the newest is the first row). When the first one is already open it is
+// fetched again in place instead - a reply that arrived while you were reading it used to show
+// only after closing and opening it again. It is redrawn only when its messages changed: a
+// redraw reloads every mail frame (loaded images, a translation), so an unchanged one is left
 // alone, and a changed one keeps your place (the same thread drawn again).
 async function mailReread() {
   if (!mailRec()) return;
   mailLoadLabels();
   mailBadge(true);
-  const list = mailLoad();
+  const at = mbox.loadedAt;
   const id = mbox.openId;
-  if (id && googleConnected && mbox.thread && mbox.thread.id === id) {
+  const list = mailLoad();
+  const seq = mbox.seq;
+  await list;
+  // a failed load, a newer view / search, or you opened or closed a mail meanwhile: that wins
+  if (!mailRec() || seq !== mbox.seq || mbox.loadedAt === at || !mbox.threads.length || mbox.openId !== id) return;
+  const first = mbox.threads[0];
+  mbox.sel = 0;
+  mailRenderList();
+  const listEl = mailEl('.mail-list');
+  if (listEl) listEl.scrollTop = 0;
+  if (id !== first.id || !mbox.thread || mbox.thread.id !== id) return mailOpenThread(first.id);
+  if (googleConnected) {
     const res = await api.mailGetThread(id);
     if (res && res.ok && mbox.openId === id && mbox.thread && mbox.thread.id === id) {
       const all = res.messages || [];
@@ -13820,6 +14308,8 @@ async function mailSendAttToTerm(rec, m, a) {
     return mailToast(a.filename + ' is ' + fmtBytes(a.size) + ' - too big to type through a terminal (' + fmtBytes(SEND_MAX_BYTES) + '). Use 💾 Save.', 'err');
   }
   if (rec._grab || rec._send) return mailToast(where + ' is busy with another transfer - try again in a moment.', 'err');
+  const held = termHeldBy(rec);
+  if (held) return mailToast(held + ' has ' + where + ' - leave it first (the file would be typed into it).', 'err');
   mailToast('📤 Sending ' + a.filename + ' to ' + where + ' …');
   const b64 = await mailAttB64(m, a);
   if (!b64) return mailToast('Could not fetch ' + a.filename, 'err');
@@ -14006,8 +14496,144 @@ function mailPopOutside(e) {
 }
 function mailHidePop() {
   const pop = mailEl('.mail-pop');
-  if (pop) pop.classList.add('hidden');
+  if (pop) {
+    pop.classList.add('hidden');
+    pop.classList.remove('rowmenu');
+    pop.onkeydown = null; // the row menu's keys must not outlive it into the next popup
+  }
   document.removeEventListener('mousedown', mailPopOutside, true);
+}
+
+// ---- right-click on a row of the list ----
+// The menu acts on the ROW clicked, never on mailTarget() (that is the OPEN mail first). A row
+// that is marked while others are marked too: the triage entries do all marked ones, as the
+// strip does. First entry (the user's ask): a reply with the answer written by AI right away.
+function mailRowMenuItems(t, many) {
+  const n = many.length;
+  const on = (l) => (n ? many.every((id) => mailThreadHas(id, l)) : mailThreadHas(t.id, l));
+  const ai = aiReady();
+  const items = [
+    ['ai-reply', '⚡ Draft a reply with AI', ai ? 'Opens a reply and the model writes it right away - you read it before sending' : 'Set up the fast AI reply first: Settings → ⚡ Fast AI reply'],
+    ['ai-replyall', '⚡ Draft a reply all with AI', ai ? 'Reply all, written by the model right away' : 'Set up the fast AI reply first: Settings → ⚡ Fast AI reply'],
+  ];
+  if (agentReady()) items.push(['agent', '🤖 Agent reply…', 'The agent drafts an answer in this thread (nothing is sent)']);
+  items.push(
+    '-',
+    ['reply', '↩ Reply', 'r'],
+    ['replyall', '⤶ Reply all', 'a'],
+    ['forward', '→ Forward', 'f'],
+    '-',
+    ['open', '📖 Open', 'Enter'],
+    n ? ['cap', n + ' marked'] : null,
+    on('UNREAD') ? ['read', '✓ Mark read', 'Shift+I'] : ['unread', '✉ Mark unread', 'Shift+U'],
+    ['star', on('STARRED') ? '☆ Remove star' : '★ Star', 's'],
+    ['label', '🏷 Label…', 'l'],
+    ['mark', mailMarks().has(t.id) ? '☐ Unmark' : '☑ Mark', 'x'],
+    '-',
+    ['archive', '🗃 Archive', 'e'],
+    ['trash', '🗑 Trash', '#'],
+    ['spam', '⚠ Spam', '!']
+  );
+  return items.filter(Boolean);
+}
+function mailRowMenu(e, i) {
+  const t = mbox.threads[i];
+  const rec = mailRec();
+  const pop = mailEl('.mail-pop');
+  if (!t || !rec || !pop) return;
+  mbox.sel = i;
+  mailRenderList();
+  const marked = mailMarkedIds();
+  const many = marked.length > 1 && marked.includes(t.id) ? marked : [];
+  const ai = aiReady();
+  pop.innerHTML =
+    `<div class="mp-cap mp-rowcap">${escapeHtml(t.subject || '(no subject)')}</div>` +
+    mailRowMenuItems(t, many)
+      .map((it) => {
+        if (it === '-') return '<div class="mp-sep"></div>';
+        if (it[0] === 'cap') return `<div class="mp-cap">${escapeHtml(it[1])} - these entries do all of them</div>`;
+        const [act, label, hint] = it;
+        const off = act.startsWith('ai-') && !ai;
+        const key = hint && hint.length <= 8 ? `<span class="mp-hint">${escapeHtml(hint)}</span>` : '';
+        return `<button class="mp-item mp-row${act === 'ai-reply' ? ' mp-first' : ''}${off ? ' mp-off' : ''}" data-rm="${act}" title="${escapeHtml(hint && hint.length > 8 ? hint : '')}">${escapeHtml(label)}${key}</button>`;
+      })
+      .join('');
+  pop.classList.add('rowmenu');
+  pop.classList.remove('hidden');
+  // at the pointer, kept inside the pane
+  const pr = rec.paneEl.getBoundingClientRect();
+  const x = Math.min(e.clientX - pr.left, pr.width - pop.offsetWidth - 8);
+  const y = Math.min(e.clientY - pr.top, pr.height - pop.offsetHeight - 8);
+  pop.style.left = Math.max(8, x) + 'px';
+  pop.style.top = Math.max(8, y) + 'px';
+  setTimeout(() => document.addEventListener('mousedown', mailPopOutside, true), 0);
+  const btns = () => [...pop.querySelectorAll('[data-rm]')];
+  const first = btns()[0];
+  if (first) first.focus();
+  pop.onkeydown = (k) => {
+    const list = btns();
+    const at = list.indexOf(document.activeElement);
+    if (k.key === 'ArrowDown' || k.key === 'ArrowUp') {
+      k.preventDefault();
+      const d = k.key === 'ArrowDown' ? 1 : -1;
+      list[(at + d + list.length) % list.length].focus();
+    } else if (k.key === 'Escape') {
+      k.preventDefault();
+      k.stopPropagation();
+      mailHidePop();
+      mailFocus();
+    }
+  };
+  pop.onclick = (c) => {
+    const b = c.target.closest('[data-rm]');
+    if (!b) return;
+    mailHidePop();
+    mailRowAct(b.dataset.rm, t.id, many);
+  };
+}
+async function mailRowAct(act, id, many) {
+  if (many.length && MAIL_MANY.includes(act)) return mailManyDo(act, many);
+  switch (act) {
+    case 'ai-reply':
+    case 'ai-replyall':
+      if (!aiReady()) {
+        mailToast('Set up the fast AI reply first: Settings → ⚡ Fast AI reply.', 'err');
+        return openSettings();
+      }
+      return mailReplyTo(id, act === 'ai-reply' ? 'reply' : 'replyall', true);
+    case 'reply':
+    case 'replyall':
+    case 'forward':
+      return mailReplyTo(id, act, act !== 'forward' && mailAiOnReply());
+    case 'agent':
+      if (!mbox.thread || mbox.thread.id !== id) await mailOpenThread(id);
+      if (mbox.thread && mbox.thread.id === id) agentDialog(agentTargetFromThread(mbox.thread));
+      return;
+    case 'open':
+      mailOpenRow(id);
+      return mailSetReadFocus(true, true);
+    case 'read':
+      mailSetFlag(id, 'UNREAD', false);
+      break;
+    case 'unread':
+      mailSetFlag(id, 'UNREAD', true);
+      if (mbox.openId === id) mailCloseReader(true);
+      break;
+    case 'star':
+      mailToggleStar(id);
+      break;
+    case 'label':
+      return mailLabelPicker(id, mailEl('.mail-row.sel'));
+    case 'mark':
+      mailToggleMark(id);
+      break;
+    case 'archive':
+    case 'trash':
+    case 'spam':
+      mailRemove(id, act);
+      break;
+  }
+  mailFocus();
 }
 
 // ---- triage ----
@@ -14374,9 +15000,9 @@ function mailKeydown(e) {
     mailSetZoom(e.key === '0' ? 1 : mailZoom + (e.key === '-' ? -0.1 : 0.1), true);
     return;
   }
-  // Ctrl+R = read the mail again. Also up here: it means nothing to a text field, and a
+  // Ctrl+R / F5 = read the mail again. Also up here: they mean nothing to a text field, and a
   // look for new mail must not depend on where the cursor happens to be.
-  if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && (e.key === 'r' || e.key === 'R')) {
+  if (((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && (e.key === 'r' || e.key === 'R')) || (e.key === 'F5' && !e.altKey)) {
     e.preventDefault();
     e.stopPropagation();
     if (!e.repeat) mailDo('refresh');
@@ -14571,13 +15197,8 @@ async function mailDo(act, single) {
     case 'reply':
     case 'replyall':
     case 'forward':
-      if (!id) return;
-      if (!mbox.thread || mbox.thread.id !== id) await mailOpenThread(id);
-      if (mbox.thread && mbox.thread.id === id) {
-        mailCompose(mailReplyDraft(mbox.thread, act));
-        // ⚡ on: the answer is written straight away (a forward is to someone else - no)
-        if (act !== 'forward' && mailAiOnReply() && mbox.draft && mbox.draft.threadId === id) aiWriteInto(mbox.draft);
-      }
+      // ⚡ on: the answer is written straight away (a forward is to someone else - no)
+      if (id) mailReplyTo(id, act, act !== 'forward' && mailAiOnReply());
       return;
     case 'compose':
       return mailCompose({});
@@ -15142,10 +15763,20 @@ if (api.onAiDelta) {
 
 // 🤖 in fast mode: a Reply all, written by the model.
 async function mailFastReply(threadId) {
+  return mailReplyTo(threadId, 'replyall', true);
+}
+// Open a reply / reply all / forward of a conversation, and with `ai` have the model write it
+// at once. Only a draft this call made is written into: when "Discard the message you are
+// writing?" is answered No, the old draft stays and must not be overwritten by the model.
+async function mailReplyTo(threadId, act, ai) {
   if (!mbox.thread || mbox.thread.id !== threadId) await mailOpenThread(threadId);
-  if (!mbox.thread || mbox.thread.id !== threadId) return;
-  mailCompose(mailReplyDraft(mbox.thread, 'replyall'));
-  if (mbox.draft) aiWriteInto(mbox.draft);
+  if (!mbox.thread || mbox.thread.id !== threadId) return null;
+  const before = mbox.draft;
+  mailCompose(mailReplyDraft(mbox.thread, act));
+  const d = mbox.draft;
+  if (!d || d === before) return null;
+  if (ai && aiReady()) aiWriteInto(d);
+  return d;
 }
 // Where YOUR part of the body ends: the signature separator, "On ... wrote:" or a forward.
 function aiOwnEnd(body) {
@@ -15166,7 +15797,9 @@ async function aiWriteInto(d) {
   if (!ta) return;
   const before = d.body;
   const end = aiOwnEnd(before);
-  const brief = before.slice(0, end).trim();
+  let brief = before.slice(0, end).trim();
+  // the "Hi Anna," a reply opens with is ours, not a brief (the model writes its own greeting)
+  if (d.greet && brief.startsWith(d.greet)) brief = brief.slice(d.greet.length).trim();
   const tail = before.slice(end).replace(/^\n*/, before.length > end ? '\n\n' : '');
   let msgs = [];
   if (d.threadId) {
@@ -16044,7 +16677,35 @@ function mailReplyDraft(thread, mode) {
     references: [last.references, last.messageId].filter(Boolean).join(' ').trim(),
     from: mailSendAsFor(last),
     body: '\n\n' + mailQuote(last),
+    greet: mailGreeting(to), // put in front by mailCompose, after the signature went in
   };
+}
+// "Hi Anna," for the first person a reply goes to; "Hi," when no first name can be told
+// (info@..., a bare address). A reply starts with it and the cursor on the line below.
+function mailGreeting(to) {
+  const first = mailFirstName(to || '');
+  return 'Hi' + (first ? ' ' + first : '') + ',';
+}
+// The greeting is still the one we wrote: the body starts with it, nothing typed into it.
+function mailGreetIntact(d) {
+  return !!d.greet && String(d.body || '').startsWith(d.greet + '\n');
+}
+// To changed: the greeting follows, unless it was edited (then it is yours).
+function mailGreetRefresh() {
+  const d = mbox.draft;
+  if (!d || !mailGreetIntact(d)) return;
+  const next = mailGreeting(d.to);
+  if (next === d.greet) return;
+  const ta = mailEl('.mc-body');
+  const pos = ta ? ta.selectionStart : 0;
+  const shift = next.length - d.greet.length;
+  d.body = next + d.body.slice(d.greet.length);
+  d.greet = next;
+  if (ta) {
+    ta.value = d.body;
+    const at = Math.max(0, Math.min(pos + shift, d.body.length));
+    ta.setSelectionRange(at, at);
+  }
 }
 // ---- a Gmail draft in compose (an agent's, or any draft in the thread) ----
 // Opens the draft itself: its recipients, subject, text, threading headers and files. Send
@@ -16198,6 +16859,12 @@ function mailCompose(init) {
     if (block) d.body = mailInsertSig(d.body, block);
     d.sig = { kind, from: d.from || '', block, html };
   }
+  // A reply opens with "Hi Anna," and the cursor on the empty line below it. A quick reply
+  // brings its own text (and caret), so it gets none.
+  if (d.greet && d.caret == null && !/^\s*\S/.test(d.body.slice(0, aiOwnEnd(d.body)))) {
+    d.body = d.greet + '\n\n' + d.body;
+    d.caret = d.greet.length + 2;
+  } else if (d.greet && d.caret != null) delete d.greet;
   d.initial = mailDraftSnap(d);
   mailRenderCompose();
   mailCheckSend();
@@ -16250,12 +16917,15 @@ function mailRenderCompose() {
     }</span>` +
     '<span class="mc-sigfmt hidden" title="Your signature goes out formatted - the one Gmail keeps for this address, with its links and images. Here you see its text; change that text and your text is sent instead.">✒ formatted signature</span>' +
     '<span class="mc-status"></span></div>' +
-    '<div class="mc-suggest hidden"></div>';
+    '<div class="mc-suggest hidden"></div><div class="mc-snipsug hidden"></div>';
   box.querySelectorAll('[data-f]').forEach((inp) => {
     inp.value = d[inp.dataset.f] || '';
     inp.addEventListener('input', () => {
       d[inp.dataset.f] = inp.value;
-      if (/^(to|cc|bcc|from)$/.test(inp.dataset.f)) mailSigRefresh(); // colleague or not, and the From address, decide the signature
+      if (/^(to|cc|bcc|from)$/.test(inp.dataset.f)) {
+        mailSigRefresh(); // colleague or not, and the From address, decide the signature
+        if (inp.dataset.f === 'to') mailGreetRefresh();
+      }
       else if (inp.dataset.f === 'body') {
         if (d.draftId) mailDraftNote();
         mailPlaceholderSync(d);
@@ -16324,6 +16994,7 @@ function mailRenderCompose() {
   const body = box.querySelector('.mc-body');
   body.addEventListener('keydown', mailBodyKeydown);
   body.addEventListener('input', mailBodyInput);
+  mailSnipSugWire(box, body);
   mailWireBodySel(body);
   ['to', 'cc', 'bcc'].forEach((k) => mailWireSuggest(box.querySelector(`[data-f="${k}"]`)));
   const sug = box.querySelector('.mc-suggest');
@@ -17315,32 +17986,219 @@ function mailInsertAt(el, start, end, text, caretInText) {
   const at = start + (caretInText == null ? text.length : caretInText);
   el.setSelectionRange(at, at);
 }
-// `;key` then Space or Tab expands in place; Ctrl+Space opens the picker.
+// The `;word` left of the caret: { start (the ";"), end, q }, or null. Letters of any language
+// (";für" finds "Für Fragen"); a ";" only counts at a line start or after a space, so the
+// semicolons of ordinary writing never open anything.
+function mailSnipToken(ta) {
+  const pos = ta.selectionStart;
+  if (pos !== ta.selectionEnd) return null;
+  const m = /(^|\s);([\p{L}\p{N}_-]*)$/u.exec(ta.value.slice(0, pos));
+  return m ? { start: pos - m[2].length - 1, end: pos, q: m[2] } : null;
+}
+// Snippets for what was typed after ";", best first: the key itself, a key or name that
+// starts with it, a name word that starts with it, then key / name / text containing it.
+function mailSnipMatches(q, list) {
+  q = String(q || '').toLowerCase();
+  const rank = (s) => {
+    const k = (s.key || '').toLowerCase();
+    const n = (s.name || '').toLowerCase();
+    if (!q) return 3;
+    if (k === q) return 0;
+    if (k.startsWith(q)) return 1;
+    if (n.startsWith(q)) return 2;
+    if (n.split(/[^\p{L}\p{N}]+/u).some((w) => w.startsWith(q))) return 3;
+    if (k.includes(q) || n.includes(q)) return 4;
+    if (String(s.text || '').toLowerCase().includes(q)) return 5;
+    return -1;
+  };
+  return (list || [])
+    .map((s, i) => ({ s, i, r: s.text ? rank(s) : -1 }))
+    .filter((x) => x.r >= 0)
+    .sort((a, b) => a.r - b.r || a.i - b.i)
+    .map((x) => x.s);
+}
+// Put a snippet in place of [start, end). `space`: the key that finished it was Space, so a
+// space follows (unless the snippet says where the caret goes).
+function mailSnipApply(ta, start, end, snip, space) {
+  const hasCursor = snip.text.includes('{cursor}');
+  const x = mailExpandSnippet(snip.text, mailDraftCtx());
+  const text = x.text + (space && !hasCursor && !/\s$/.test(x.text) ? ' ' : '');
+  mailInsertAt(ta, start, end, text, hasCursor ? x.caret : null);
+}
+// ---- the live list under the caret while typing `;word` ----
+// The textarea keeps the focus the whole time (it is an autocomplete, not the picker): ↑↓ and
+// the mouse choose, Enter / Tab put it in, Esc closes the list only.
+const mailSnipSug = { open: false, list: [], sel: 0, tok: null, ta: null, moved: false }; // moved: the user chose a row
+function mailSnipSugEl() {
+  return mailEl('.mc-snipsug');
+}
+function mailSnipSugClose() {
+  mailSnipSug.open = false;
+  mailSnipSug.tok = null;
+  const el = mailSnipSugEl();
+  if (el) el.classList.add('hidden');
+}
+function mailSnipSugDraw() {
+  const el = mailSnipSugEl();
+  if (!el) return;
+  const st = mailSnipSug;
+  el.innerHTML =
+    st.list
+      .map(
+        (s, i) =>
+          `<div class="mss-item${i === st.sel ? ' sel' : ''}" data-i="${i}"><span class="mss-name">${escapeHtml(s.name || '(unnamed)')}</span>` +
+          (s.key ? `<span class="mp-key">;${escapeHtml(s.key)}</span>` : '') +
+          `<span class="mss-prev">${escapeHtml(s.text.replace(/\s+/g, ' ').slice(0, 90))}</span></div>`
+      )
+      .join('') +
+    `<div class="mss-hint">${st.list.length > 1 ? '↑↓ or the mouse to choose · ' : ''}Enter to insert · Esc</div>`;
+  const cur = el.querySelector('.mss-item.sel');
+  if (cur) cur.scrollIntoView({ block: 'nearest' });
+}
+// Where the caret is drawn, relative to the textarea's box: a mirror div with the same text
+// metrics, cut at the caret.
+function mailCaretXY(ta, pos) {
+  const cs = getComputedStyle(ta);
+  const m = document.createElement('div');
+  [
+    'boxSizing', 'width', 'paddingTop', 'paddingRight', 'paddingBottom', 'paddingLeft', 'borderTopWidth', 'borderRightWidth',
+    'borderBottomWidth', 'borderLeftWidth', 'fontFamily', 'fontSize', 'fontWeight', 'fontStyle', 'letterSpacing', 'lineHeight',
+    'textTransform', 'wordSpacing', 'tabSize', 'textIndent',
+  ].forEach((p) => (m.style[p] = cs[p]));
+  m.style.position = 'absolute';
+  m.style.visibility = 'hidden';
+  m.style.top = '0';
+  m.style.left = '-9999px';
+  m.style.whiteSpace = 'pre-wrap';
+  m.style.overflowWrap = 'break-word';
+  m.style.overflow = 'hidden';
+  m.textContent = ta.value.slice(0, pos);
+  const mark = document.createElement('span');
+  mark.textContent = '​';
+  m.appendChild(mark);
+  document.body.appendChild(m);
+  const lh = parseFloat(cs.lineHeight) || parseFloat(cs.fontSize) * 1.3 || 18;
+  const out = { x: mark.offsetLeft, y: mark.offsetTop - ta.scrollTop, h: lh };
+  m.remove();
+  return out;
+}
+function mailSnipSugUpdate(ta) {
+  const tok = mailSnipToken(ta);
+  if (!tok) return mailSnipSugClose();
+  const list = mailSnipMatches(tok.q, mailSnippetList()).slice(0, 8);
+  if (!list.length) return mailSnipSugClose();
+  const el = mailSnipSugEl();
+  if (!el) return;
+  const st = mailSnipSug;
+  // a row the user chose (arrows, mouse) stays chosen while it still matches; otherwise the best
+  const same = st.open && st.tok && st.tok.start === tok.start;
+  const keep = same && st.moved ? st.list[st.sel] : null;
+  if (!same) st.moved = false;
+  st.list = list;
+  st.sel = Math.max(0, keep ? list.indexOf(keep) : 0);
+  st.tok = tok;
+  st.ta = ta;
+  st.open = true;
+  mailSnipSugDraw();
+  el.classList.remove('hidden');
+  // under the caret's line, or above it when the box would run out of the compose panel
+  const box = ta.offsetParent || ta.parentElement;
+  const c = mailCaretXY(ta, tok.start);
+  const y = Math.max(0, Math.min(c.y, ta.clientHeight - c.h));
+  const below = ta.offsetTop + y + c.h + 2;
+  const above = ta.offsetTop + y - el.offsetHeight - 2;
+  const room = box ? box.clientHeight : Infinity;
+  el.style.top = (below + el.offsetHeight > room && above >= 0 ? above : below) + 'px';
+  const maxLeft = Math.max(0, (box ? box.clientWidth : 9999) - el.offsetWidth - 6);
+  el.style.left = Math.max(6, Math.min(ta.offsetLeft + c.x, maxLeft)) + 'px';
+}
+function mailSnipSugAccept(i, space) {
+  const st = mailSnipSug;
+  const s = st.list[i == null ? st.sel : i];
+  const ta = st.ta;
+  const tok = ta && mailSnipToken(ta);
+  mailSnipSugClose();
+  if (!s || !tok) return;
+  mailSnipApply(ta, tok.start, tok.end, s, space);
+}
+// Wired on every compose render (the panel's innerHTML is new each time).
+function mailSnipSugWire(box, ta) {
+  const el = box.querySelector('.mc-snipsug');
+  if (!el) return;
+  mailSnipSugClose();
+  // mousedown, not click: the textarea keeps the focus (its blur would close the list first)
+  el.addEventListener('mousedown', (e) => {
+    e.preventDefault();
+    const it = e.target.closest('[data-i]');
+    if (it) mailSnipSugAccept(+it.dataset.i, false);
+  });
+  // pointing at a row chooses it, so Enter takes what the mouse is on
+  el.addEventListener('mousemove', (e) => {
+    const it = e.target.closest('[data-i]');
+    if (!it || +it.dataset.i === mailSnipSug.sel) return;
+    mailSnipSug.sel = +it.dataset.i;
+    mailSnipSug.moved = true;
+    el.querySelectorAll('.mss-item').forEach((x) => x.classList.toggle('sel', +x.dataset.i === mailSnipSug.sel));
+  });
+  ta.addEventListener('blur', () => setTimeout(() => {
+    if (document.activeElement !== ta) mailSnipSugClose();
+  }, 150));
+  // the caret moved by click or by keys that type nothing: follow it
+  ta.addEventListener('click', () => (mailSnipSug.open ? mailSnipSugUpdate(ta) : null));
+  ta.addEventListener('keyup', (e) => {
+    if (mailSnipSug.open && /^(ArrowLeft|ArrowRight|Home|End)$/.test(e.key)) mailSnipSugUpdate(ta);
+  });
+  ta.addEventListener('scroll', () => (mailSnipSug.open ? mailSnipSugUpdate(ta) : null));
+}
+// `;key` then Space or Tab expands in place; while the live list is open, ↑↓ / Enter / Tab /
+// Esc belong to it. Ctrl+Space opens the picker.
 function mailBodyKeydown(e) {
   const ta = e.target;
   if (e.key === ' ' && e.ctrlKey && !e.altKey && !e.metaKey) {
     e.preventDefault();
     e.stopPropagation();
+    mailSnipSugClose();
     return mailSnippetPicker(ta, 0);
   }
+  const st = mailSnipSug;
+  if (st.open && st.ta === ta && !e.ctrlKey && !e.altKey && !e.metaKey) {
+    const n = st.list.length;
+    if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+      e.preventDefault();
+      e.stopPropagation();
+      st.sel = (st.sel + (e.key === 'ArrowDown' ? 1 : -1) + n) % n;
+      st.moved = true;
+      return mailSnipSugDraw();
+    }
+    if ((e.key === 'Enter' && !e.shiftKey) || (e.key === 'Tab' && !e.shiftKey)) {
+      e.preventDefault();
+      e.stopPropagation();
+      return mailSnipSugAccept(null, false);
+    }
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      e.stopPropagation(); // closes the list, not the message
+      return mailSnipSugClose();
+    }
+  }
   if ((e.key !== ' ' && e.key !== 'Tab') || e.ctrlKey || e.altKey || e.metaKey || e.shiftKey) return;
-  const pos = ta.selectionStart;
-  if (pos !== ta.selectionEnd) return;
-  const m = /(^|\s);([\w-]+)$/.exec(ta.value.slice(0, pos));
-  if (!m) return;
-  const snip = mailSnippetList().find((s) => s.key && s.key.toLowerCase() === m[2].toLowerCase());
+  const tok = mailSnipToken(ta);
+  if (!tok || !tok.q) return;
+  const snip = mailSnippetList().find((s) => s.key && s.key.toLowerCase() === tok.q.toLowerCase());
   if (!snip) return;
   e.preventDefault();
-  const hasCursor = snip.text.includes('{cursor}');
-  const x = mailExpandSnippet(snip.text, mailDraftCtx());
-  const text = x.text + (e.key === ' ' && !hasCursor && !/\s$/.test(x.text) ? ' ' : '');
-  mailInsertAt(ta, pos - m[2].length - 1, pos, text, hasCursor ? x.caret : null);
+  mailSnipSugClose();
+  mailSnipApply(ta, tok.start, tok.end, snip, e.key === ' ');
 }
 function mailBodyInput(e) {
   if (mailInserting) return;
   const ta = e.target;
   const pos = ta.selectionStart;
-  if (e.inputType === 'insertText' && pos >= 2 && ta.value.slice(pos - 2, pos) === ';;') mailSnippetPicker(ta, 2);
+  if (e.inputType === 'insertText' && pos >= 2 && ta.value.slice(pos - 2, pos) === ';;') {
+    mailSnipSugClose();
+    return mailSnippetPicker(ta, 2);
+  }
+  mailSnipSugUpdate(ta);
 }
 function mailSnippetPicker(ta, trigger) {
   const pop = mailEl('.mail-pop');
@@ -17591,6 +18449,7 @@ const MAIL_MEMORY_MAX = 40;
 const MAIL_LEARN_AT = 3; // offer on the third time
 const MAIL_SIMILAR = 0.82; // bigram similarity that counts as "the same reply"
 const MAIL_SEL_MIN = 3;
+const MAIL_SEL_GAP = 28; // px between the pointer and the selection pill (above it)
 // Case, punctuation and spacing do not make a reply different.
 function mailNorm(t) {
   return String(t || '')
@@ -17729,7 +18588,11 @@ function mailSelCheck(x, y, text, to, src) {
   pill.classList.remove('hidden');
   const pr = rec.paneEl.getBoundingClientRect();
   pill.style.left = Math.max(6, Math.min(pr.width - pill.offsetWidth - 6, x - pr.left + 8)) + 'px';
-  pill.style.top = Math.max(6, Math.min(pr.height - pill.offsetHeight - 6, y - pr.top + 14)) + 'px';
+  // ABOVE the pointer, clear of the line being selected (it sat 14 px below, on the text you
+  // were editing); below only when there is no room above.
+  const above = y - pr.top - pill.offsetHeight - MAIL_SEL_GAP;
+  const top = above >= 6 ? above : y - pr.top + MAIL_SEL_GAP;
+  pill.style.top = Math.max(6, Math.min(pr.height - pill.offsetHeight - 6, top)) + 'px';
 }
 function mailWireSelPill(rec) {
   const p = rec.paneEl;
@@ -18535,9 +19398,9 @@ function mailAttachFromShell(anchor) {
 async function mailShellBrowse(rec, dir, anchor) {
   const pop = mailEl('.mail-pop');
   if (!pop || !mbox.draft) return;
-  if (!rec.term || rec.term.buffer.active.type !== 'normal') {
+  if (!rec.term || termHeldBy(rec)) {
     mailHidePop();
-    return mailComposeStatus(mailShellTitle(rec) + ': a full-screen program has the terminal - leave it first.', true);
+    return mailComposeStatus(mailShellTitle(rec) + ': ' + (termHeldBy(rec) || 'a program') + ' has the terminal - leave it first.', true);
   }
   if (rec._grab || rec._send) {
     mailHidePop();
@@ -18655,9 +19518,9 @@ async function mailSaveBrowse(rec, dir, anchor, m, a) {
   const pop = mailEl('.mail-pop');
   if (!pop) return;
   const where = mailShellTitle(rec);
-  if (!rec.term || rec.term.buffer.active.type !== 'normal') {
+  if (!rec.term || termHeldBy(rec)) {
     mailHidePop();
-    return mailToast(where + ': a full-screen program has the terminal - leave it first.', 'err');
+    return mailToast(where + ': ' + (termHeldBy(rec) || 'a program') + ' has the terminal - leave it first.', 'err');
   }
   if (rec._grab || rec._send) {
     mailHidePop();
@@ -18801,7 +19664,7 @@ function tmuxAgo(sec) {
   return 'active ' + Math.round(d / 86400) + ' d ago';
 }
 async function tmuxAsk(rec) {
-  if (!rec || !rec.term || rec.term.buffer.active.type !== 'normal') return null;
+  if (!rec || !rec.term || termHeldBy(rec)) return null;
   if (rec._grab || rec._send) return null;
   const free = await new Promise((r) => whenInBandFree(rec, () => r(true), () => r(false)));
   if (!free) return null;
@@ -19722,60 +20585,63 @@ function fmtMins(mins) {
 function calendarTick() {
   if (!googleConnected) return;
   const now = Date.now();
-  const timed = upcomingEvents
-    .filter((e) => !e.allDay && e.start)
-    .map((e) => ({ ...e, t: Date.parse(e.start) }))
-    .filter((e) => e.t > now - 15 * 60000)
-    .sort((a, b) => a.t - b.t);
+  const timed = timedMeetings();
   const next = timed[0];
   if (!next) {
     els.calendar.textContent = '📅 No upcoming events';
     els.calendar.classList.remove('flashing');
-    currentAlertId = null;
+    currentAlertIds = [];
     setMeetingFlash(false);
+    hideMeetingAlert();
     titleText = TITLE_BASE;
     titleAnimate = false;
     return;
   }
   const lead = next.t - now;
+  const group = meetingsWith(next, timed);
+  const more = group.length > 1 ? ' +' + (group.length - 1) : '';
   // Log a meeting once, when it starts.
-  if (lead <= 0 && next.id && !bbLoggedMeetings.has(next.id)) {
-    bbLoggedMeetings.add(next.id);
+  for (const e of timed) {
+    if (e.t > now || !e.id || bbLoggedMeetings.has(e.id)) continue;
+    bbLoggedMeetings.add(e.id);
     logEvent('meeting', {
-      title: next.summary || 'Meeting',
+      title: e.summary || 'Meeting',
       detail: 'started',
-      ref: next.meetLink ? { type: 'url', url: next.meetLink } : null,
+      ref: e.meetLink ? { type: 'url', url: e.meetLink } : null,
     });
   }
   const mins = Math.round(lead / 60000);
   els.calendar.textContent =
-    '📅 ' + next.summary + ' ' + (lead >= 0 ? 'in ' + fmtMins(mins) : '(now)');
-  if (next.meetLink) {
+    '📅 ' + next.summary + more + ' ' + (lead >= 0 ? 'in ' + fmtMins(mins) : '(now)');
+  const joins = meetingJoins(group);
+  for (const j of joins) {
     const join = document.createElement('a');
     join.className = 'cal-join';
-    join.textContent = 'Join';
-    join.title = next.meetLink;
+    join.textContent = joins.length > 1 ? 'Join ' + meetShort(j.summary) : 'Join';
+    join.title = j.summary + '\n' + j.url;
     join.addEventListener('click', (e) => {
       e.stopPropagation();
-      api.openExternal(next.meetLink);
+      api.openExternal(j.url);
     });
     els.calendar.appendChild(join);
   }
 
-  // Alert window: 3 min before → 15 min after, until acknowledged.
-  const alerting = lead <= 3 * 60000 && now < next.t + 15 * 60000 && !ackedEvents.has(next.id);
-  els.calendar.classList.toggle('flashing', alerting);
-  currentAlertId = alerting ? next.id : null;
+  // Alert window: 3 min before → 15 min after, until acknowledged. EVERY meeting in it alerts,
+  // not just the first: two at the same time, or a second one while the first still runs.
+  const alerts = timed.filter((e) => e.t - now <= 3 * 60000 && now < e.t + 15 * 60000 && !ackedEvents.has(e.id));
+  els.calendar.classList.toggle('flashing', alerts.length > 0);
+  currentAlertIds = alerts.map((e) => e.id);
 
   // Hard-to-miss centered popup (raises the window) while unacknowledged.
-  if (alerting) showMeetingAlert(next, lead);
+  if (alerts.length) showMeetingAlert(alerts, now);
   else hideMeetingAlert();
 
   // Whole-window pulse in the last ~2 minutes (slow/faint far out, faster/stronger near).
-  setMeetingFlash(lead > 0 && lead <= 120000 && !ackedEvents.has(next.id), lead);
+  const pulse = alerts.find((e) => e.t > now && e.t - now <= 120000);
+  setMeetingFlash(!!pulse, pulse ? pulse.t - now : 0);
 
   // Reflect an imminent appointment (≤30 min) in the window title; bounce it in the last 5 min.
-  const shortSummary = next.summary.length > 32 ? next.summary.slice(0, 30) + '…' : next.summary;
+  const shortSummary = (next.summary.length > 32 ? next.summary.slice(0, 30) + '…' : next.summary) + more;
   if (lead < 0) {
     titleText = `🔴 ${shortSummary} now — ${TITLE_BASE}`;
     titleAnimate = now < next.t + 15 * 60000;
@@ -19786,17 +20652,25 @@ function calendarTick() {
     titleText = TITLE_BASE;
     titleAnimate = false;
   }
-  if (alerting && !notifiedEvents.has(next.id)) {
-    notifiedEvents.add(next.id);
-    if (meetingChime) playMeetingChime();
-    try {
-      new Notification('📅 ' + next.summary, {
-        body: lead >= 0 ? 'Starts in ' + fmtMins(mins) : 'Starting now',
-      });
-    } catch (_) {
-      /* ignore */
+  const fresh = alerts.filter((e) => !notifiedEvents.has(e.id));
+  if (fresh.length) {
+    if (meetingChime) playMeetingChime(); // once, however many start together
+    for (const e of fresh) {
+      notifiedEvents.add(e.id);
+      const l = e.t - now;
+      try {
+        new Notification('📅 ' + e.summary, {
+          body: l >= 0 ? 'Starts in ' + fmtMins(Math.round(l / 60000)) : 'Starting now',
+        });
+      } catch (_) {
+        /* ignore */
+      }
     }
   }
+}
+function meetShort(s) {
+  s = s || 'Meeting';
+  return s.length > 16 ? s.slice(0, 15) + '…' : s;
 }
 
 // Window pulse: from 2 min out (slow, faint) ramping to fast/stronger near start.
@@ -19812,32 +20686,83 @@ function setMeetingFlash(active, lead) {
   el.classList.remove('hidden');
 }
 
-function acknowledgeAlert() {
-  if (currentAlertId) {
-    ackedEvents.add(currentAlertId);
-    calendarTick();
-  }
+// `ids`: only these (a Join on one row of several); none = every meeting alerting now.
+function acknowledgeAlert(ids) {
+  const which = ids || currentAlertIds;
+  if (!which.length) return;
+  for (const id of which) ackedEvents.add(id);
+  calendarTick();
 }
 
-// Centered "you have a meeting" popup. Raises the Cockpit window once per event.
-function showMeetingAlert(ev, lead) {
+function meetWhen(e, now) {
+  const hm = new Date(e.t).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+  const l = e.t - now;
+  return l >= 0 ? `starts in ${fmtMins(Math.max(0, Math.round(l / 60000)))} · ${hm}` : `started at ${hm}`;
+}
+// Centered "you have a meeting" popup, one row per meeting when several alert at once (each
+// with its own Join, plus Join all). Raises the Cockpit window once per event.
+let maRowsKey = '';
+function showMeetingAlert(list, now) {
   const el = document.getElementById('meeting-alert');
-  document.getElementById('ma-title').textContent = ev.summary || 'Meeting';
-  const startHm = new Date(ev.t).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
-  document.getElementById('ma-when').textContent =
-    lead >= 0 ? `starts in ${fmtMins(Math.max(0, Math.round(lead / 60000)))} · ${startHm}` : `started at ${startHm}`;
+  const one = list.length === 1 ? list[0] : null;
+  const together = list.every((e) => Math.abs(e.t - list[0].t) < MEET_SAME_MS);
+  document.getElementById('ma-title').textContent = one
+    ? one.summary || 'Meeting'
+    : list.length + (together ? ' meetings at the same time' : ' meetings');
+  document.getElementById('ma-when').textContent = one || together ? meetWhen(list[0], now) : '';
   const join = document.getElementById('ma-join');
-  if (ev.meetLink) {
-    join.href = ev.meetLink;
-    join.dataset.url = ev.meetLink;
+  if (one && one.meetLink) {
+    join.href = one.meetLink;
+    join.dataset.url = one.meetLink;
+    join.dataset.id = one.id || '';
     join.classList.remove('hidden');
   } else {
     join.classList.add('hidden');
   }
+  const joins = meetingJoins(list);
+  document.getElementById('ma-join-all').classList.toggle('hidden', !!one || joins.length < 2);
+  const rows = document.getElementById('ma-list');
+  rows.classList.toggle('hidden', !!one);
+  // Rebuilt only when the meetings change: a repaint between mousedown and mouseup eats the click.
+  // (the meeting notes are part of the key: a note saved while the alert is up shows at once)
+  const key = one ? '' : list.map((e) => e.id + ':' + ((meetNoteFor(e.id) || {}).text || '')).join('|');
+  if (key !== maRowsKey) {
+    maRowsKey = key;
+    rows.innerHTML = one
+      ? ''
+      : list
+          .map(
+            (e, i) =>
+              `<div class="ma-row" data-i="${i}"><div class="ma-row-text">` +
+              `<div class="ma-row-title">${escapeHtml(e.summary || 'Meeting')}</div><div class="ma-row-when"></div>${meetNoteRowHtml(e)}</div>` +
+              (e.meetLink ? `<button type="button" class="ma-row-join">▶ Join</button>` : '') +
+              '</div>',
+          )
+          .join('');
+    rows.querySelectorAll('.ma-row').forEach((row) => {
+      const e = list[+row.dataset.i];
+      const nb = row.querySelector('.ma-row-note');
+      if (nb) nb.addEventListener('click', () => meetNoteEdit(e));
+      const b = row.querySelector('.ma-row-join');
+      if (b) {
+        b.title = e.meetLink;
+        b.addEventListener('click', () => {
+          api.openExternal(e.meetLink);
+          acknowledgeAlert([e.id]); // the others stay up until joined or dismissed
+        });
+      }
+    });
+  }
+  if (!one) rows.querySelectorAll('.ma-row').forEach((row) => {
+    row.querySelector('.ma-row-when').textContent = meetWhen(list[+row.dataset.i], now);
+  });
+  meetNoteAlert(list); // the prep note of a single meeting, and its 📝 button
+  el._list = list;
   el.classList.remove('hidden');
-  // Pull the window to the foreground the first time we alert for this event.
-  if (ev.id && !poppedAlerts.has(ev.id)) {
-    poppedAlerts.add(ev.id);
+  // Pull the window to the foreground the first time we alert for an event.
+  const fresh = list.filter((e) => e.id && !poppedAlerts.has(e.id));
+  if (fresh.length) {
+    for (const e of fresh) poppedAlerts.add(e.id);
     if (api.bringToFront) api.bringToFront();
   }
 }
@@ -19852,6 +20777,26 @@ function hideMeetingAlert() {
       if (join.dataset.url) api.openExternal(join.dataset.url);
       acknowledgeAlert(); // opening the meeting counts as acknowledging it
       hideMeetingAlert();
+    });
+  }
+  const joinAll = document.getElementById('ma-join-all');
+  if (joinAll) {
+    joinAll.addEventListener('click', () => {
+      const list = document.getElementById('meeting-alert')._list || [];
+      for (const j of meetingJoins(list)) api.openExternal(j.url);
+      acknowledgeAlert();
+      hideMeetingAlert();
+    });
+  }
+  const noteBtn = document.getElementById('ma-note-btn');
+  if (noteBtn) noteBtn.addEventListener('click', () => noteBtn._ev && meetNoteEdit(noteBtn._ev));
+  const noteBox = document.getElementById('ma-note');
+  if (noteBox) {
+    noteBox.addEventListener('click', (e) => {
+      const a = e.target.closest('a[href]');
+      if (!a) return;
+      e.preventDefault();
+      api.openExternal(a.getAttribute('href'));
     });
   }
   const dismiss = document.getElementById('ma-dismiss');
@@ -19892,15 +20837,15 @@ function renderCalendarPreview() {
   for (const e of list) {
     const lead = e.t - now;
     const row = document.createElement('div');
-    row.className = 'cal-ev' + (!e.allDay && lead <= 3 * 60000 && lead > -15 * 60000 ? ' soon' : '');
+    row.className = 'cpv-row' + (!e.allDay && lead <= 3 * 60000 && lead > -15 * 60000 ? ' soon' : '');
     const time = document.createElement('span');
-    time.className = 'cal-ev-time';
+    time.className = 'cpv-time';
     time.textContent = fmtEventTime(e);
     const title = document.createElement('span');
-    title.className = 'cal-ev-title';
+    title.className = 'cpv-title';
     const mins = Math.round(lead / 60000);
     title.textContent =
-      e.summary + (!e.allDay ? ' · ' + (lead >= 0 ? 'in ' + fmtMins(mins) : 'now') : '');
+      (meetNoteFor(e.id) ? '📝 ' : '') + e.summary + (!e.allDay ? ' · ' + (lead >= 0 ? 'in ' + fmtMins(mins) : 'now') : '');
     row.appendChild(time);
     row.appendChild(title);
     if (e.meetLink) {
@@ -19937,7 +20882,7 @@ function hideCalendarPreview() {
 // a meeting about to start: then the click is "I have seen it", as it always was.
 els.calendar.addEventListener('click', (e) => {
   if (e.target.closest('.cal-join')) return; // Join has its own handler
-  if (currentAlertId) return acknowledgeAlert();
+  if (currentAlertIds.length) return acknowledgeAlert();
   hideCalendarPreview();
   createCalendarTab();
 });
@@ -20457,7 +21402,8 @@ async function openExpose() {
 
   recs.forEach((rec, i) => {
     // Mail is a snapshot too: moving an iframe in the DOM reloads it.
-    const live = rec.kind !== 'web' && rec.kind !== 'mail' && !!rec.paneEl;
+    // An app window (embed) is a native window over the pane, not in it: a snapshot too.
+    const live = rec.kind !== 'web' && rec.kind !== 'mail' && rec.kind !== 'embed' && !!rec.paneEl;
     moved.push({ rec, parent: rec.paneEl.parentNode, cls: rec.paneEl.className, live });
     if (live) {
       rec.paneEl.classList.add('active'); // force it visible inside the card
@@ -21576,6 +22522,27 @@ function renderNote(note) {
     saveNotes();
   });
   el.appendChild(titleInput);
+  // A meeting note (meetnotes.js): which meeting, Join while it is still to come, and the
+  // calendar entry. The title is the user's; this line is not editable.
+  if (note.meeting) {
+    el.classList.add('note-meeting');
+    const m = note.meeting;
+    const line = document.createElement('div');
+    line.className = 'note-meet';
+    const end = Date.parse(m.end || m.start || '');
+    const live = isFinite(end) && end > Date.now();
+    line.innerHTML =
+      '<span title="A local note for this meeting - nothing of it goes to Google">📅 ' + escapeHtml(meetNoteWhen(m.start) || 'meeting') + '</span>' +
+      (live && m.meetLink ? ' <button type="button" class="note-meet-btn" data-nm="join">Join</button>' : '') +
+      (m.htmlLink ? ' <button type="button" class="note-meet-btn" data-nm="open" title="Open it in Google Calendar">Calendar</button>' : '');
+    line.addEventListener('mousedown', (e) => e.stopPropagation());
+    line.addEventListener('click', (e) => {
+      const b = e.target.closest('[data-nm]');
+      if (!b) return;
+      api.openExternal(b.dataset.nm === 'join' ? m.meetLink : m.htmlLink);
+    });
+    el.appendChild(line);
+  }
 
   const body = document.createElement('div');
   body.className = 'note-body';
@@ -22194,9 +23161,16 @@ function renderDeck(rec) {
   const mtg = nextTimedEvent();
   const mtgCard = mtg
     ? `<div class="dk-big">${deckCountdown(mtg.startMs - now)}</div>` +
-      `<div class="dk-line">${escapeHtml(mtg.summary || 'Meeting')}</div>` +
+      mtg.names.map((n) => `<div class="dk-line">${escapeHtml(n)}</div>`).join('') +
       `<div class="dk-sub">${new Date(mtg.startMs).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', hour12: false })}</div>` +
-      (mtg.meetLink ? `<button class="dk-btn dk-join" data-act="join">▶ Join</button>` : '')
+      (mtg.joins.length
+        ? `<div class="dk-row dk-joins">` +
+          mtg.joins
+            .map((j, i) => `<button class="dk-btn dk-join" data-act="join" data-i="${i}" title="${escapeHtml(j.url)}">▶ Join${mtg.joins.length > 1 ? ' ' + escapeHtml(meetShort(j.summary)) : ''}</button>`)
+            .join('') +
+          (mtg.joins.length > 1 ? `<button class="dk-btn dk-join" data-act="join-all">▶ Join all</button>` : '') +
+          '</div>'
+        : '')
     : `<div class="dk-empty">No meetings ahead</div>`;
 
   // Project time today
@@ -22251,16 +23225,17 @@ function renderDeck(rec) {
     `<div class="dk-cap dk-launch-cap">Quick launch</div><div class="dk-launch-row">${launch}</div>`;
 
   rec.deckBody.querySelectorAll('[data-act]').forEach((el) => {
-    el.addEventListener('click', () => deckAction(el.dataset.act, mtg));
+    el.addEventListener('click', () => deckAction(el.dataset.act, mtg, el.dataset.i));
   });
 }
-function deckAction(act, mtg) {
+function deckAction(act, mtg, i) {
   const click = (elId) => {
     const b = document.getElementById(elId);
     if (b) b.click();
   };
   switch (act) {
-    case 'join': if (mtg && mtg.meetLink) api.openExternal(mtg.meetLink); break;
+    case 'join': if (mtg && mtg.joins[+i || 0]) api.openExternal(mtg.joins[+i || 0].url); break;
+    case 'join-all': if (mtg) mtg.joins.forEach((j) => api.openExternal(j.url)); break;
     case 'proj-toggle': setProjectRunning(!paRunning); break;
     case 'proj-open': case 'proj': openProjectOverlay(); break;
     case 'ssh': openDialog(); break;
@@ -22844,6 +23819,7 @@ setInterval(() => {
   }
   if (settings && typeof settings.tmuxOffer === 'boolean') tmuxOffer = settings.tmuxOffer;
   if (settings && typeof settings.whereAuto === 'boolean') whereAuto = settings.whereAuto;
+  if (settings && typeof settings.loginLinks === 'boolean') loginLinks = settings.loginLinks;
   if (settings && typeof settings.screenControl === 'boolean') screenControlOn = settings.screenControl;
   if (settings && typeof settings.screenOffLimits === 'boolean') screenOffLimits = settings.screenOffLimits;
   if (settings && Number.isFinite(settings.screenMaxWidth)) screenMaxWidth = settings.screenMaxWidth;
@@ -23055,7 +24031,7 @@ setInterval(() => {
       else if (t.kind === 'notes') created = !!createNotesTab();
       else if (t.kind === 'deck') created = !!createDeckTab();
       else if (t.kind === 'mail') created = !!createMailTab();
-      else if (tabKinds[t.kind]) created = !!tabKinds[t.kind].create();
+      else if (tabKinds[t.kind]) created = !!tabKinds[t.kind].create(t); // the saved entry, for kinds that keep data per tab
       else if (t.kind === 'slack' && slackReady && t.channel) created = !!createSlackTab(t.channel);
       // Each create activates the new tab — reapply a manual rename to it.
       if (created && t.title && activeTabId) applyRestoredTitle(activeTabId, t.title);
