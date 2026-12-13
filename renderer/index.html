@@ -677,6 +677,14 @@
               <option value="30">30 seconds</option>
             </select>
           </label>
+          <div class="settings-mailsig">
+            <div class="settings-mailsig-cap">Mail buttons - your own one-click buttons on an open mail: forward it, answer it or send a note about it (Alt+1..9)</div>
+            <div id="set-mail-buttons"></div>
+            <div class="mbt-foot">
+              <button type="button" class="mail-btn" id="set-mail-btn-add">+ Add a button</button>
+              <span class="mbt-vars">In Text and Subject: {first} {name} {from} {email} {subject} {date} {today} {tomorrow} {project} {clip}</span>
+            </div>
+          </div>
           <label class="settings-check" style="margin-top: 6px">
             <input type="checkbox" id="set-mail-clean-links" />
             Open links without their trackers (unwrap redirects, drop utm_ and similar)
@@ -803,11 +811,12 @@
         <div class="settings-section" style="margin-top: 14px">
           <h3>Terminal scrolling</h3>
           <div class="settings-status">
-            What <b>Shift+scroll</b> sends to the shell. Full-screen apps (tmux, less, vim,
-            Claude Code) draw on the alternate screen, so the terminal has no scrollback of
-            its own to move - only the app can page its own view.
-            Tip: <code>set -g mouse on</code> in <code>~/.tmux.conf</code> makes a plain
-            scroll work natively, with no key translation at all.
+            Full-screen apps (tmux, less, vim, Claude Code) draw on the alternate screen, so the
+            terminal has no scrollback of its own to move - only the app can page its own view.
+            So on such a screen the <b>mouse wheel</b> sends keys to the app, and
+            <b>Shift+scroll</b> does it on any screen. <b>Auto</b> picks the keys by what is on
+            screen. An app that asks for the mouse itself (tmux with
+            <code>set -g mouse on</code>, vim, htop) gets the wheel as it is.
             <br /><b>No PageUp / PageDown keys?</b> <b>Alt+Shift+↑/↓</b> sends whatever is
             chosen here (the bytes are synthesized, so the key never has to exist on your
             keyboard), and <b>Ctrl+Shift+↑/↓</b> pages this terminal's own scrollback.
@@ -821,15 +830,16 @@
             URL pastes in one piece. For output wrapped at a word boundary use
             <b>🔗 Copy as one line</b> on the tab hover sheet.
           </div>
-          <label for="set-wheel-keys">Shift+scroll sends</label>
+          <label for="set-wheel-keys">Scrolling a full-screen app sends</label>
           <select id="set-wheel-keys">
+            <option value="auto">Auto - by the app on screen (recommended)</option>
             <option value="page">PgUp / PgDn</option>
             <option value="tmux">tmux copy-mode (prefix + PgUp)</option>
             <option value="ctrlbf">Ctrl+B / Ctrl+F (less, vi, man)</option>
             <option value="arrows">Arrow up / down (3 lines)</option>
             <option value="wheel">Mouse wheel report (SGR)</option>
             <option value="custom">Custom sequence…</option>
-            <option value="off">Nothing (keep local scrollback)</option>
+            <option value="off">Nothing (the terminal's own behaviour)</option>
           </select>
           <div class="settings-row" id="wheel-tmux-row">
             <label for="set-tmux-prefix">tmux prefix</label>

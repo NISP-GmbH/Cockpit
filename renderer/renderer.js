@@ -306,6 +306,8 @@ const els = {
   setGoogleConnect: document.getElementById('set-google-connect'),
   setMailQuiet: document.getElementById('set-mail-quiet'),
   setMailUndo: document.getElementById('set-mail-undo'),
+  setMailButtons: document.getElementById('set-mail-buttons'),
+  setMailButtonAdd: document.getElementById('set-mail-btn-add'),
   setMailBadge: document.getElementById('set-mail-badge'),
   setTmuxOffer: document.getElementById('set-tmux-offer'),
   setWhereAuto: document.getElementById('set-where-auto'),
@@ -908,7 +910,8 @@ function termScrollKey(term, e, id) {
   if (arrow && e.altKey && e.shiftKey && !e.ctrlKey && !e.metaKey) {
     // Only claim the key if something was actually sent - with the feature off, let it
     // through to the shell instead of swallowing it silently.
-    return sendRemoteScroll(tabs.get(id), up, null, 1);
+    const rec = tabs.get(id);
+    return !!rec && sendRemoteScroll(rec, up, null, 1, wheelShiftKind(rec));
   }
   return false;
 }
@@ -928,12 +931,18 @@ function termScrollKey(term, e, id) {
 //   arrows  three Up/Down presses; works wherever plain cursor keys scroll.
 //   wheel   a real SGR mouse-wheel report, for apps that asked for mouse tracking.
 //   custom  whatever you type.
-// The best answer for tmux is usually none of these: 'set -g mouse on' makes tmux
-// request mouse tracking, and then xterm forwards a plain wheel natively.
+//   auto    (default) decided per notch by what is on screen - `wheelAutoKind`.
+// The PLAIN wheel uses the same choice on a full-screen program that did not ask for mouse
+// reports: xterm itself would send arrow keys there, which a shell turns into history and
+// Claude Code answers with "Scroll wheel is sending arrow keys · use PgUp/PgDn to scroll"
+// (the user saw that; the content never moved). Saved as `wheelMode` - the old `wheelKeys`
+// key is ignored on purpose, so every install starts on Auto.
+// The best answer for tmux is still 'set -g mouse on': tmux then asks for mouse reports,
+// and xterm forwards a plain wheel natively (we leave it alone then).
 // On by default: a wrapped line pasted with its wraps in it is broken text, and that
 // is far more often wrong than a genuinely full-width line being joined.
 let copyJoinWraps = true;
-let wheelKeys = 'page';
+let wheelKeys = 'auto';
 let wheelUpSeq = '\x1b[5~';
 let wheelDownSeq = '\x1b[6~';
 let tmuxPrefix = 'C-b';
@@ -970,23 +979,58 @@ function parseKeySeq(str) {
   );
 }
 
+// Auto: which keys scroll the program on screen. Claude Code (its own words, or its hint
+// about the wheel) pages with PgUp/PgDn; a tmux status bar (default "[session] 0:name*", top
+// or bottom row) means copy-mode, which scrolls the pane's history; anything else gets the
+// arrows xterm would send anyway (less, man). Once we parked tmux in copy-mode we stay with
+// tmux until the next keystroke leaves it. Looked up at most every 400 ms per tab.
+const WHEEL_CLAUDE_HINT = /Scroll wheel is sending arrow keys/i;
+const TMUX_STATUS_RE = /^\[[^\]]{1,40}\] {0,4}\d+:\S/;
+function termTmuxBar(rec) {
+  const buf = rec.term.buffer.active;
+  const top = buf.getLine(buf.viewportY);
+  const bot = buf.getLine(buf.viewportY + rec.term.rows - 1);
+  return [top, bot].some((l) => l && TMUX_STATUS_RE.test(l.translateToString(true).trim()));
+}
+function wheelAutoKind(rec) {
+  const now = Date.now();
+  if (rec._wheelAuto && now - rec._wheelAuto.at < 400) return rec._wheelAuto.kind;
+  let kind = 'arrows';
+  try {
+    if (rec._copyMode) kind = 'tmux';
+    else {
+      const text = termScreenText(rec);
+      if (TERM_PROGRAM_MARKS.test(text) || WHEEL_CLAUDE_HINT.test(text)) kind = 'page';
+      else if (termTmuxBar(rec)) kind = 'tmux';
+    }
+  } catch (_) {
+    /* unreadable: arrows, as xterm would */
+  }
+  rec._wheelAuto = { at: now, kind };
+  return kind;
+}
+// The mode in force for this tab right now (Auto resolved).
+function wheelKindFor(rec) {
+  return wheelKeys === 'auto' ? wheelAutoKind(rec) : wheelKeys;
+}
+
 // The bytes for one notch, given the direction and where the pointer sits.
-function wheelSeqFor(up, rec, e) {
-  if (wheelKeys === 'off') return '';
-  if (wheelKeys === 'custom') return parseKeySeq(up ? wheelUpSeq : wheelDownSeq);
-  if (wheelKeys === 'tmux') {
+function wheelSeqFor(up, rec, e, kind = wheelKindFor(rec)) {
+  if (kind === 'off') return '';
+  if (kind === 'custom') return parseKeySeq(up ? wheelUpSeq : wheelDownSeq);
+  if (kind === 'tmux') {
     // prefix+PageUp enters copy-mode (tmux's own default binding) and pages up.
     // Going down needs no prefix: copy-mode already binds PageDown.
     // Remember that we parked the pane in copy-mode, so the next keystroke can leave it.
     if (up) rec._copyMode = true;
     return up ? parseKeySeq(tmuxPrefix) + '\x1b[5~' : '\x1b[6~';
   }
-  if (wheelKeys === 'wheel') {
+  if (kind === 'wheel') {
     // SGR mouse report: button 64 = wheel up, 65 = wheel down, 1-based cell coords.
     const cell = termCellAt(rec, e);
     return '\x1b[<' + (up ? 64 : 65) + ';' + cell.col + ';' + cell.row + 'M';
   }
-  const p = WHEEL_PRESETS[wheelKeys] || WHEEL_PRESETS.page;
+  const p = WHEEL_PRESETS[kind] || WHEEL_PRESETS.page;
   return up ? p.up : p.down;
 }
 
@@ -1010,6 +1054,9 @@ function termCellAt(rec, e) {
 }
 
 const WHEEL_PAGE_STEP = 60; // px of wheel travel per emitted key
+// A page key moves a lot more than a line: one per notch (a notched mouse reports ~100 px),
+// so a single notch does not throw the view three pages.
+const WHEEL_PAGE_STEP_BIG = 100;
 
 // Scrolling up in tmux mode leaves the pane in copy-mode, where the next thing you type
 // would be a copy-mode command rather than input - the classic "why is nothing happening"
@@ -1019,7 +1066,7 @@ const WHEEL_PAGE_STEP = 60; // px of wheel travel per emitted key
 function leaveCopyModeIfParked(rec, data) {
   if (!rec || !rec._copyMode) return;
   rec._copyMode = false;
-  if (!tmuxAutoExit || wheelKeys !== 'tmux') return;
+  if (!tmuxAutoExit) return; // the flag is only ever set by a tmux scroll (manual or Auto)
   // Keys that already leave copy-mode on their own: just forget the flag, so we never
   // inject a stray q into a shell prompt.
   if (data === 'q' || data === '\x1b' || data === '\r') return;
@@ -1029,9 +1076,9 @@ function leaveCopyModeIfParked(rec, data) {
 
 // Write the configured "scroll the remote app" keys, `count` notches worth.
 // Shared by Shift+wheel and its keyboard twin so both stay in sync with the setting.
-function sendRemoteScroll(rec, up, e, count) {
+function sendRemoteScroll(rec, up, e, count, kind) {
   if (!rec || rec.status === 'closed' || rec.status === 'error') return false;
-  const one = wheelSeqFor(up, rec, e);
+  const one = wheelSeqFor(up, rec, e, kind || wheelKindFor(rec));
   if (!one) return false;
   const seq = one.repeat(Math.max(1, Math.min(count || 1, 8)));
   if (rec.kind === 'local') api.ptyWrite(rec.id, seq);
@@ -1039,26 +1086,71 @@ function sendRemoteScroll(rec, up, e, count) {
   return true;
 }
 
+// The PLAIN wheel: only on the alternate screen (the normal one has xterm's own scrollback),
+// and only when the program did not ask for mouse reports (then xterm forwards the wheel
+// itself, which is the best case - tmux with `mouse on`, vim, htop). 'arrows' is what xterm
+// does there anyway, so that is left to xterm (its line count matches its own scrolling).
+// One exception to "an app that asked for the mouse gets it": tmux with `mouse on` asks for
+// it, but Claude Code inside does not, so tmux answers the wheel with copy-mode - the pane's
+// OLD lines from before Claude started, not the conversation (the user saw exactly that). So
+// in Auto, tmux bar + Claude Code on screen = PgUp/PgDn from us even with mouse tracking on.
+function termWheelPlainKind(rec) {
+  if (wheelKeys === 'off' || !rec.term) return null;
+  let mouse = false;
+  try {
+    if (rec.term.buffer.active.type !== 'alternate') return null;
+    const modes = rec.term.modes;
+    mouse = !!(modes && modes.mouseTrackingMode && modes.mouseTrackingMode !== 'none');
+  } catch (_) {
+    return null;
+  }
+  if (mouse) {
+    if (wheelKeys !== 'auto' || wheelAutoKind(rec) !== 'page') return null;
+    try {
+      if (!termTmuxBar(rec)) return null; // Claude on its own asked for the mouse: let it have it
+    } catch (_) {
+      return null;
+    }
+    return 'page';
+  }
+  const kind = wheelKindFor(rec);
+  return kind === 'arrows' || kind === 'off' ? null : kind;
+}
+// Shift+wheel and Alt+Shift+arrows: "send keys to the program" on any screen. Auto's quiet
+// fallback (leave it to xterm) would make them do nothing on the normal screen, so it pages.
+function wheelShiftKind(rec) {
+  const kind = wheelKindFor(rec);
+  return kind === 'arrows' && wheelKeys === 'auto' ? 'page' : kind;
+}
 function attachTermPageWheel(paneEl, id) {
   let accum = 0;
   paneEl.addEventListener(
     'wheel',
     (e) => {
-      if (!e.shiftKey || e.ctrlKey || e.altKey || e.metaKey) return;
-      if (wheelKeys === 'off') return; // leave the gesture to xterm's own scrollback
+      if (e.ctrlKey || e.altKey || e.metaKey) return;
       const rec = tabs.get(id);
       if (!rec || rec.status === 'closed' || rec.status === 'error') return;
+      let kind;
+      if (e.shiftKey) {
+        if (wheelKeys === 'off') return; // leave the gesture to xterm's own scrollback
+        kind = wheelShiftKind(rec);
+      } else {
+        kind = termWheelPlainKind(rec);
+        if (!kind) return; // xterm scrolls / forwards it as usual
+      }
       e.preventDefault();
-      e.stopPropagation(); // capture phase: keep xterm from also scrolling scrollback
+      e.stopPropagation(); // capture phase: keep xterm from also scrolling / sending arrows
       // Wheel deltas vary wildly by device (a notched mouse reports ~100px per click,
       // a trackpad ~1px per event), so accumulate and emit one key per step - otherwise
       // a single trackpad flick would fire dozens of keys.
+      const step = kind === 'page' || kind === 'tmux' || kind === 'ctrlbf' ? WHEEL_PAGE_STEP_BIG : WHEEL_PAGE_STEP;
       const px = e.deltaMode === 1 ? e.deltaY * 16 : e.deltaMode === 2 ? e.deltaY * 400 : e.deltaY;
+      if (accum && Math.sign(px) !== Math.sign(accum)) accum = 0; // turned around: start fresh
       accum += px;
-      const n = Math.trunc(accum / WHEEL_PAGE_STEP);
+      const n = Math.trunc(accum / step);
       if (!n) return;
-      accum -= n * WHEEL_PAGE_STEP;
-      sendRemoteScroll(rec, n < 0, e, Math.abs(n));
+      accum -= n * step;
+      sendRemoteScroll(rec, n < 0, e, Math.abs(n), kind);
     },
     { capture: true, passive: false }
   );
@@ -5700,16 +5792,111 @@ function termUrls(term, rows) {
 }
 // A click on a link in a terminal (both kinds). Ctrl / Shift = system browser, as before. A link
 // cut at the row end is only its first row to the link addon: the whole URL is looked up first.
+// A plain click opens a small menu at the pointer (the user asked for a way to COPY a link):
+// open in a Cockpit tab / in the browser / copy. The first entry has the focus, so Enter (or a
+// second click on it) opens as before; keys O / B / C, Esc closes.
 function termLinkClick(id, event, uri) {
   if (event && (event.ctrlKey || event.metaKey || event.shiftKey)) return api.openExternal(uri);
   const rec = tabs.get(id);
-  if (loginLinks && rec && rec.term) {
-    let full = uri;
-    if (loginUrlInfo(uri) || uri.length >= rec.term.cols - 8)
-      full = termUrls(rec.term, 1000).filter((u) => u.startsWith(uri)).sort((a, b) => b.length - a.length)[0] || uri;
-    if (loginUrlInfo(full)) return loginOpen(rec, full);
+  let full = uri;
+  if (rec && rec.term && (loginUrlInfo(uri) || uri.length >= rec.term.cols - 8))
+    full = termUrls(rec.term, 1000).filter((u) => u.startsWith(uri)).sort((a, b) => b.length - a.length)[0] || uri;
+  termLinkMenu(rec, full, event);
+}
+// What a menu entry does: 'tab' | 'browser' | 'copy'. A sign-in link never goes to a tab (the
+// login must happen in the browser that keeps the session), so 'tab' opens the browser for it.
+function termLinkDo(rec, url, act) {
+  if (act === 'copy') return api.clipboardWrite(url);
+  const login = loginLinks && loginUrlInfo(url);
+  if (login && rec) return loginOpen(rec, url);
+  if (act === 'browser') return api.openExternal(url);
+  openLinkInTab(url, false, rec && rec.id); // beside the terminal it came from
+}
+function termLinkMenuClose(refocus) {
+  const m = document.getElementById('term-linkmenu');
+  if (!m || m.classList.contains('hidden')) return;
+  m.classList.add('hidden');
+  if (refocus && m._rec && tabs.has(m._rec.id) && activeTabId === m._rec.id) focusTerm(m._rec);
+  m._rec = null;
+}
+function termLinkMenu(rec, url, event) {
+  let m = document.getElementById('term-linkmenu');
+  if (!m) {
+    m = document.createElement('div');
+    m.id = 'term-linkmenu';
+    m.className = 'term-linkmenu hidden';
+    document.body.appendChild(m);
+    // Any press outside closes it; capture, so a terminal's own handler cannot swallow it.
+    window.addEventListener(
+      'mousedown',
+      (e) => {
+        if (!m.classList.contains('hidden') && !m.contains(e.target)) termLinkMenuClose(false);
+      },
+      true
+    );
+    m.addEventListener('keydown', (e) => {
+      const k = e.key.toLowerCase();
+      const act = { o: 'tab', b: 'browser', c: 'copy' }[k];
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        termLinkMenuClose(true);
+      } else if (act && !e.ctrlKey && !e.altKey && !e.metaKey) {
+        e.preventDefault();
+        e.stopPropagation();
+        m.querySelector('[data-tl="' + act + '"]').click();
+      } else if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+        e.preventDefault();
+        const items = [...m.querySelectorAll('.tl-item')];
+        const i = items.indexOf(document.activeElement);
+        items[(i + (e.key === 'ArrowDown' ? 1 : items.length - 1)) % items.length].focus();
+      }
+    });
+    m.addEventListener('click', (e) => {
+      const b = e.target.closest('[data-tl]');
+      if (!b) return;
+      const act = b.dataset.tl;
+      const r = m._rec;
+      const u = m._url;
+      if (act === 'copy') {
+        termLinkDo(r, u, 'copy');
+        b.textContent = '✓ Copied';
+        setTimeout(() => termLinkMenuClose(true), 450);
+        return;
+      }
+      termLinkMenuClose(false);
+      termLinkDo(r, u, act);
+    });
   }
-  createWebTab(uri);
+  const login = loginLinks && loginUrlInfo(url);
+  let host = url;
+  try {
+    host = new URL(url).host;
+  } catch (_) {
+    /* show it as it is */
+  }
+  m._rec = rec || null;
+  m._url = url;
+  m.innerHTML =
+    '<div class="tl-head" title="' + escapeHtml(url) + '"><b>' + escapeHtml(host) + '</b><span>' + escapeHtml(url) + '</span></div>' +
+    (login
+      ? '<button class="tl-item" data-tl="browser">🔑 Open in your browser <kbd>B</kbd></button>'
+      : '<button class="tl-item" data-tl="tab">🌐 Open in a Cockpit tab <kbd>O</kbd></button>' +
+        '<button class="tl-item" data-tl="browser">↗ Open in your browser <kbd>B</kbd></button>') +
+    '<button class="tl-item" data-tl="copy">📋 Copy link <kbd>C</kbd></button>';
+  m.classList.remove('hidden');
+  // At the pointer, kept inside the window.
+  const x = event && Number.isFinite(event.clientX) ? event.clientX : window.innerWidth / 2;
+  const y = event && Number.isFinite(event.clientY) ? event.clientY : window.innerHeight / 2;
+  const w = m.offsetWidth;
+  const h = m.offsetHeight;
+  m.style.left = Math.max(6, Math.min(x + 4, window.innerWidth - w - 6)) + 'px';
+  m.style.top = Math.max(6, y + 8 + h > window.innerHeight - 6 ? y - h - 8 : y + 8) + 'px';
+  // After the click is over: xterm puts the focus back into its textarea on mouseup.
+  setTimeout(() => {
+    const first = m.querySelector('.tl-item');
+    if (first && !m.classList.contains('hidden')) first.focus();
+  }, 0);
 }
 // Called from the ssh data router with the decoded text: cheap test per chunk, then at most one
 // look at the screen per 400 ms (Ink redraws the login screen with its spinner many times a second).
@@ -6445,11 +6632,31 @@ function activeWebRec() {
 }
 // A link inside a page asked for a new tab (see the window-open handler in main.js).
 // Ctrl/middle-click wants it in the background, so restore the previous tab afterwards.
-function openLinkInTab(url, background) {
+function openLinkInTab(url, background, fromId) {
   if (!url) return;
   const prev = activeTabId;
+  const src = fromId || prev;
   createWebTab(url); // always activates the tab it makes
+  if (activeTabId !== prev) placeTabAfter(activeTabId, src);
   if (background && prev && prev !== activeTabId && tabs.has(prev)) activateTab(prev);
+}
+// A tab opened from a link goes right NEXT to the tab the link was in (the user's ask), not at
+// the end of the strip. Several links from the same tab line up in the order they were opened,
+// like a browser: `linkTail` remembers the last one per source, used while it is still to the
+// right of the source (dragged elsewhere or closed = start again beside the source).
+const linkTail = new Map();
+function placeTabAfter(newId, srcId) {
+  const nr = tabs.get(newId);
+  const sr = tabs.get(srcId);
+  if (!nr || !sr || !nr.tabEl || !sr.tabEl || newId === srcId || !sr.tabEl.isConnected) return;
+  let anchor = sr.tabEl;
+  const tail = tabs.get(linkTail.get(srcId));
+  if (tail && tail.tabEl && tail.tabEl.isConnected && tail.tabEl !== nr.tabEl && sr.tabEl.compareDocumentPosition(tail.tabEl) & Node.DOCUMENT_POSITION_FOLLOWING) {
+    anchor = tail.tabEl;
+  }
+  if (anchor.nextSibling !== nr.tabEl) anchor.after(nr.tabEl);
+  linkTail.set(srcId, newId);
+  syncTabOrderFromDom(); // the map order and the saved order (persistTabOrder) follow the strip
 }
 // A web tab's right-click "Save as a sticky note": main names the page by its webContents id.
 if (api.onWebCtxNote) {
@@ -7819,6 +8026,7 @@ async function openSettings() {
     : 'e.g. company.com, company.de';
   els.setMailUndo.value = String(mailUndoSec);
   if (els.setMailUndo.value !== String(mailUndoSec)) els.setMailUndo.value = '15';
+  mailButtonsRender();
   els.setCmdDone.checked = cmdDoneNotify;
   els.setPip.checked = pipEnabled;
   els.setGrass.checked = exposeGrass;
@@ -8026,6 +8234,8 @@ els.setMailUndo.addEventListener('change', () => {
   api.saveSettings({ mailUndoSec });
 });
 
+mailButtonsWire();
+
 els.setMailQuiet.addEventListener('change', () => {
   mailQuietFocus = els.setMailQuiet.checked;
   api.saveSettings({ mailQuietFocus });
@@ -8056,6 +8266,8 @@ els.setGrass.addEventListener('change', () => {
 
 // Show only the fields the chosen mode actually uses, and say what it will send.
 const WHEEL_HELP = {
+  auto:
+    'Claude Code on screen: PgUp / PgDn. A tmux status bar: tmux copy-mode (it scrolls the pane history; typing leaves it). Anything else (less, man): arrow keys, as the terminal does by itself. Set your tmux prefix below if it is not C-b.',
   page:
     "Classic pager keys. Note: some editors (the Claude Code prompt box among them) bind these to jump to the start / end of the input instead of scrolling.",
   tmux:
@@ -8067,10 +8279,10 @@ const WHEEL_HELP = {
     "A real mouse-wheel report. Only does anything if the app asked for mouse tracking - and if it did, a plain (unshifted) scroll already works.",
   custom:
     "Any bytes you like. Backslash escapes (\\x1b, \\e, \\n, \\r, \\t) and C-x control notation are understood.",
-  off: "Shift+scroll is left alone, so it scrolls this terminal's own scrollback.",
+  off: "The wheel is left to the terminal: its own scrollback, or arrow keys on a full-screen app.",
 };
 function updateWheelKeysUI() {
-  els.wheelTmuxRow.style.display = wheelKeys === 'tmux' ? '' : 'none';
+  els.wheelTmuxRow.style.display = wheelKeys === 'tmux' || wheelKeys === 'auto' ? '' : 'none';
   els.wheelCustomRow.style.display = wheelKeys === 'custom' ? '' : 'none';
   els.wheelHelp.textContent = WHEEL_HELP[wheelKeys] || '';
 }
@@ -8082,7 +8294,7 @@ function saveWheelKeys() {
   wheelUpSeq = els.setWheelUp.value;
   wheelDownSeq = els.setWheelDown.value;
   updateWheelKeysUI();
-  api.saveSettings({ copyJoinWraps, wheelKeys, tmuxPrefix, tmuxAutoExit, wheelUpSeq, wheelDownSeq });
+  api.saveSettings({ copyJoinWraps, wheelMode: wheelKeys, tmuxPrefix, tmuxAutoExit, wheelUpSeq, wheelDownSeq });
 }
 els.setJoinWraps.addEventListener('change', saveWheelKeys);
 els.setWheelKeys.addEventListener('change', saveWheelKeys);
@@ -12291,6 +12503,7 @@ const MAIL_KEY_HELP = [
   ['Ctrl+J', 'write it with AI (while writing; your words are the brief)'],
   ['r / a / f', 'reply / reply all / forward'],
   ['1 - 9', 'quick reply (open conversation)'],
+  ['Alt+1 - 9', 'your mail buttons, in their Settings order (Settings → Google → Mail buttons)'],
   [';; or Ctrl+Space', 'insert a snippet (while writing)'],
   [';key + Space', 'expand a snippet by its shortcut'],
   ['c', 'compose'],
@@ -12346,6 +12559,8 @@ function createMailTab(opts) {
   paneEl.tabIndex = -1; // focusable, so the keyboard map has somewhere to listen
   paneEl.innerHTML =
     '<div class="mail-top">' +
+    // A second ⟳ next to the search (user's ask: the right one is too far away). Same act.
+    '<button class="mail-btn mail-refresh-l" data-act="refresh" title="Refresh: read the mail again (F5 or Ctrl+R)">⟳</button>' +
     '<input class="mail-search" type="search" placeholder="Search mail  ( / )" spellcheck="false" />' +
     '<div class="mail-views"></div>' +
     '<select class="mail-labels" title="Show a label"></select>' +
@@ -12507,6 +12722,12 @@ function mailWire(rec) {
     mailOpenRow(t.id);
   });
   p.querySelector('.mail-reader').addEventListener('click', (e) => {
+    const mb = e.target.closest('[data-mb]');
+    if (mb) {
+      const mm = mb.closest('.mm');
+      return mailRunButton(mb.dataset.mb, mbox.openId, mm ? mm._msg : null);
+    }
+    if (e.target.closest('[data-mbadd]')) return mailButtonsSetup(null, !mailButtons.length);
     const b = e.target.closest('.mr-bar [data-act]');
     if (b) return mailDo(b.dataset.act, true);
     const qr = e.target.closest('.mr-quick [data-qr]');
@@ -12657,8 +12878,24 @@ function mailFocus() {
 // Called from activateTab: the one explicit moment to catch up on a stale list.
 function mailOnShow() {
   mailFocus();
+  mbox.autoOpen = true; // coming to the tab: show a conversation, not an empty reader (user's ask)
+  mailAutoOpen();
   if (googleConnected && !mbox.loading && Date.now() - mbox.loadedAt > 60000) mailLoad(false, true);
   if (mbox.canSend == null) mailCheckSend();
+}
+// Open the selected row (the first one, unless you moved) when nothing is open. Armed only by
+// coming to the tab, and used once: a Back / Esc while you stay here is respected, and a
+// background refresh never opens anything by itself. The list may still be on its way at the
+// first visit - then mailLoad calls this when it lands.
+function mailAutoOpen() {
+  if (!mbox.autoOpen) return;
+  const rec = mailRec();
+  if (!rec || activeTabId !== rec.id) return (mbox.autoOpen = false);
+  if (mbox.openId) return (mbox.autoOpen = false);
+  if (!mbox.threads.length) return; // not here yet: stays armed for mailLoad
+  mbox.autoOpen = false;
+  const t = mbox.threads[mbox.sel] || mbox.threads[0];
+  if (t) mailOpenThread(t.id);
 }
 
 // ---- views, search, labels ----
@@ -13009,6 +13246,7 @@ async function mailLoad(more, silent) {
   const k = selId ? mbox.threads.findIndex((t) => t.id === selId) : -1;
   mbox.sel = k !== -1 ? k : Math.min(Math.max(mbox.sel, 0), mbox.threads.length - 1);
   mailRenderList();
+  if (!more) mailAutoOpen(); // the tab was shown before its list had arrived
   mailPrefetch(); // the next page, before it is needed
   setTimeout(mailAutoMore, 0); // a list that does not fill the pane yet, or you are already at the end
 }
@@ -13256,6 +13494,7 @@ function mailRenderThread() {
       : '<button class="mail-btn" data-act="reply" title="Reply (r)">↩ Reply</button>' +
         '<button class="mail-btn" data-act="replyall" title="Reply all (a)">⤶ All</button>') +
     '<button class="mail-btn" data-act="forward" title="Forward (f)">↪ Forward</button>' +
+    '<span class="mr-mbtns"></span>' +
     '</div>' +
     `<div class="mr-subject">${escapeHtml(subj)}</div>` +
     '<div class="mr-msgs"></div>';
@@ -13269,6 +13508,7 @@ function mailRenderThread() {
   if (redraw) reader.scrollTop = keepTop;
   else mailScrollToCurrent(reader, box, t);
   agentPaintReader();
+  mailButtonsPaint(); // after the messages: each head has its own group
 }
 // A long thread opens at the mail that matters - the first unread one, else the newest (a
 // draft at the end does not count) - not at the top of the older ones folded above it. Short
@@ -13325,6 +13565,7 @@ function mailMessageEl(m, expanded) {
     `<span class="mm-addr">${escapeHtml(mailAddr(m.from))}</span>` +
     `<span class="mm-date">${escapeHtml(when)}</span>` +
     ((m.labelIds || []).includes('DRAFT') ? '<button class="mail-btn mm-editdraft" title="Edit and send it from here">✏ Edit draft</button>' : '') +
+    ((m.labelIds || []).includes('DRAFT') ? '' : '<span class="mm-mbtns"></span>') +
     `<button class="mail-x mm-trash" title="${(m.labelIds || []).includes('DRAFT') ? 'Delete this draft' : 'Move just this message to Trash'}">🗑</button>` +
     '</div>' +
     `<div class="mm-snip">${escapeHtml(mailDecodeEntities(m.snippet))}</div>` +
@@ -13342,7 +13583,8 @@ function mailMessageEl(m, expanded) {
     e.stopPropagation(); // not a fold of the message
     mailRemoveMessage(m, el);
   });
-  el.querySelector('.mm-head').addEventListener('click', () => {
+  el.querySelector('.mm-head').addEventListener('click', (e) => {
+    if (e.target.closest('.mm-mbtns')) return; // a mail button, not a fold of the message
     el.classList.toggle('open');
     if (el.classList.contains('open')) mailFillBody(el, m);
   });
@@ -15020,6 +15262,17 @@ function mailKeydown(e) {
   }
   if (tag === 'BUTTON' && (e.key === 'Enter' || e.key === ' ')) return; // the button's own click
   if (e.ctrlKey || e.metaKey || e.altKey) {
+    // Alt+1..9 = your mail buttons, in their Settings order, on the open (or selected) mail
+    const dig = e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey && /^Digit([1-9])$/.exec(e.code || '');
+    if (dig) {
+      const b = mailButtons[+dig[1] - 1];
+      if (b) {
+        e.preventDefault();
+        e.stopPropagation();
+        if (!e.repeat) mailRunButton(b.id, mailTarget());
+      }
+      return;
+    }
     // Ctrl+U = unread, as in Outlook and Thunderbird. Handled here, so it stops at the mail
     // pane: the project-time revert only owns Ctrl+U while its overlay has the focus.
     if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && (e.key === 'u' || e.key === 'U')) {
@@ -17720,7 +17973,7 @@ function mailAfterSent(d, res, sentAtts) {
       // no answer about it at all: a main process older than this page (updated, not restarted)
       (d.draftId && res.draftDeleted === undefined ? ' - the Gmail draft is still there: restart Cockpit to finish updating' : '')
   );
-  const offer = d.mode === 'draft' || d.aiWritten ? null : mailLearnFromSent(d); // a draft's (or the model's) text is not yours to learn from
+  const offer = d.mode === 'draft' || d.aiWritten || d.mailButton ? null : mailLearnFromSent(d); // a draft's (or the model's) text is not yours to learn from
   if (offer && missing <= 0) mailOfferLearn(offer); // a missing-file warning is more important
   logEvent('mail', {
     title: 'sent · ' + (d.subject || '(no subject)'),
@@ -17729,6 +17982,297 @@ function mailAfterSent(d, res, sentAtts) {
   });
   if (mbox.openId && res.threadId === mbox.openId) mailOpenThread(mbox.openId);
   if (d.draftId) mailDraftsChanged(); // a sent draft leaves Drafts
+}
+// ---- Mail buttons: the user's OWN one-click buttons on an open mail (Settings -> Google ->
+// Mail buttons; `mailButtons`, saved). Each one sends a mail made from the open one: a forward
+// with its files, a reply, or a new mail with just a text - to an address the user typed. The
+// addresses live ONLY in the local settings, never in code. Everything goes out through the
+// normal send, so the undo wait applies and Undo hands it back as a draft to edit.
+let mailButtons = [];
+const MAIL_BTN_MAX = 12;
+const MAIL_BTN_KINDS = {
+  forward: 'Forward the mail (with its files)',
+  reply: 'Reply to the sender',
+  text: 'A new mail with just the text',
+};
+const MAIL_BTN_WHERE = { both: 'Top bar and each message', bar: 'Top bar only', msg: 'Each message only' };
+const MAIL_BTN_VARS = '{first} {name} {from} {email} {subject} {date} {today} {tomorrow} {project} {clip}';
+function mailBtnNewId() {
+  return 'b' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
+}
+function mailCleanButtons(list) {
+  if (!Array.isArray(list)) return [];
+  const str = (v, n) => (typeof v === 'string' ? v.slice(0, n) : '');
+  const seen = new Set();
+  return list
+    .filter((b) => b && typeof b === 'object')
+    .slice(0, MAIL_BTN_MAX)
+    .map((b) => {
+      let id = str(b.id, 40).replace(/[^\w-]/g, '') || mailBtnNewId();
+      while (seen.has(id)) id = mailBtnNewId();
+      seen.add(id);
+      return {
+        id,
+        label: str(b.label, 40),
+        kind: MAIL_BTN_KINDS[b.kind] ? b.kind : 'forward',
+        to: str(b.to, 500),
+        cc: str(b.cc, 500),
+        subject: str(b.subject, 300),
+        text: str(b.text, 5000),
+        where: MAIL_BTN_WHERE[b.where] ? b.where : 'both',
+        confirm: !!b.confirm,
+        sig: !!b.sig,
+      };
+    });
+}
+function mailBtnAddrsOk(s) {
+  const list = mailSplit(String(s || ''));
+  return list.length > 0 && list.every((x) => /^[^\s@<>,;"]+@[^\s@<>,;"]+\.[^\s@<>,;"]+$/.test(mailAddr(x)));
+}
+// A reply may leave To empty (= the sender); the others need somewhere to go.
+function mailBtnReady(b) {
+  if (b.cc.trim() && !mailBtnAddrsOk(b.cc)) return false;
+  if (b.kind === 'reply' && !b.to.trim()) return true;
+  return mailBtnAddrsOk(b.to);
+}
+function mailBtnLabel(b) {
+  return b.label.trim() || '(unnamed button)';
+}
+function mailBtnTitle(b, i) {
+  if (!mailBtnReady(b)) return mailBtnLabel(b) + ' - no valid address yet: click to set it in Settings';
+  const what =
+    b.kind === 'forward' ? 'Forward this mail to ' + b.to.trim()
+    : b.kind === 'reply' ? 'Reply to ' + (b.to.trim() || 'the sender')
+    : 'Send a new mail to ' + b.to.trim();
+  const first = b.text.trim().split('\n')[0];
+  return (
+    what +
+    (first ? ' with "' + first.slice(0, 60) + (first.length > 60 ? '…' : '') + '"' : '') +
+    (b.confirm ? ' (asks first)' : '') +
+    (i < 9 ? ' - Alt+' + (i + 1) : '')
+  );
+}
+function mailBtnHtml(b, i, cls) {
+  return (
+    `<button class="mail-btn ${cls}${mailBtnReady(b) ? '' : ' unset'}" data-mb="${escapeHtml(b.id)}" ` +
+    `title="${escapeHtml(mailBtnTitle(b, i))}"${mbox.mbBusy ? ' disabled' : ''}>${escapeHtml(mailBtnLabel(b))}</button>`
+  );
+}
+// The one painter: the top bar's group (with ＋, so the feature can be found) and every
+// message head's group. Called after a thread is drawn and after any change in Settings.
+function mailButtonsPaint() {
+  const rec = mailRec();
+  if (!rec) return;
+  const bar = rec.paneEl.querySelector('.mr-mbtns');
+  if (bar)
+    bar.innerHTML =
+      mailButtons.map((b, i) => (b.where !== 'msg' ? mailBtnHtml(b, i, 'mr-mbtn') : '')).join('') +
+      '<button class="mail-btn mr-mbadd" data-mbadd="1" title="Your own buttons: forward or answer a mail with one click (set them up in Settings)">＋</button>';
+  rec.paneEl.querySelectorAll('.mm-mbtns').forEach((box) => {
+    box.innerHTML = mailButtons.map((b, i) => (b.where !== 'bar' ? mailBtnHtml(b, i, 'mm-mbtn') : '')).join('');
+  });
+}
+// The template: the snippet variables ({first} and {name} are the SENDER's here), plus
+// {from} / {email} / {date} of the mail the button is used on.
+function mailBtnFill(tpl, m) {
+  const s = mailExpandSnippet(String(tpl || ''), { to: m.from || '', subject: m.subject || '' }).text;
+  return s.replace(/\{(from|email|date)\}/g, (_, k) => (k === 'from' ? m.from || '' : k === 'email' ? mailAddr(m.from || '') : mailWhen(m)));
+}
+// Build the message a button sends. `msg` = one message (its own button), else the newest real one.
+function mailBtnDraft(b, t, msg) {
+  const real = t.messages.filter((x) => !(x.labelIds || []).includes('DRAFT'));
+  const m = msg || real[real.length - 1] || t.messages[t.messages.length - 1] || {};
+  const src = { id: t.id, messages: [m] };
+  const text = mailBtnFill(b.text, m).replace(/\s+$/, '');
+  let d;
+  if (b.kind === 'text') {
+    d = { mode: 'new', to: '', cc: '', bcc: '', subject: m.subject || '', body: text, from: mailSendAsFor(m) };
+  } else {
+    const base = mailReplyDraft(src, b.kind === 'reply' ? 'reply' : 'forward');
+    delete base.greet; // the button's text is the opening
+    d = Object.assign({ cc: '', bcc: '' }, base, { body: text ? text + base.body : base.body.replace(/^\n+/, '') });
+  }
+  if (b.to.trim()) d.to = b.to.trim();
+  if (b.cc.trim()) d.cc = b.cc.trim();
+  if (b.subject.trim()) d.subject = mailBtnFill(b.subject, m).replace(/[\r\n]+/g, ' ').trim();
+  d.attachments = [];
+  d.mailButton = b.id; // not your words: no snippet learning
+  if (b.sig) {
+    const kind = mailSigKind(d);
+    const { block, html } = mailSigPick(kind, d.from);
+    if (block) d.body = mailInsertSig(d.body, block);
+    d.sig = { kind, from: d.from || '', block, html };
+  }
+  return d;
+}
+// Settings, at that button's card (or a new one), the cursor where it is needed.
+async function mailButtonsSetup(id, add) {
+  const ov = document.getElementById('settings-overlay');
+  if (!ov || ov.classList.contains('hidden')) await openSettings();
+  if (add) {
+    if (mailButtons.length >= MAIL_BTN_MAX) mailToast('That is the most buttons there can be (' + MAIL_BTN_MAX + ').', 'err');
+    else {
+      const b = mailCleanButtons([{ kind: 'forward', where: 'both' }])[0];
+      mailButtons.push(b);
+      mailButtonsSave();
+      mailButtonsPaint();
+      id = b.id;
+    }
+  }
+  mailButtonsRender();
+  const card = id && els.setMailButtons && els.setMailButtons.querySelector(`.mbt-card[data-id="${CSS.escape(id)}"]`);
+  const target = card || els.setMailButtonAdd;
+  if (!target) return;
+  target.scrollIntoView({ block: 'center' });
+  if (card) {
+    const b = mailButtons.find((x) => x.id === id);
+    const k = !b || !b.label.trim() ? 'label' : !mailBtnReady(b) ? (b.cc.trim() && !mailBtnAddrsOk(b.cc) ? 'cc' : 'to') : 'label';
+    const f = card.querySelector(`[data-k="${k}"]`);
+    if (f) f.focus();
+  }
+}
+async function mailRunButton(id, threadId, msg) {
+  const b = mailButtons.find((x) => x.id === id);
+  if (!b) return;
+  if (!mailBtnReady(b)) {
+    mailToast('"' + mailBtnLabel(b) + '" needs an address first.');
+    return mailButtonsSetup(b.id);
+  }
+  if (mbox.mbBusy || !threadId) return;
+  if (mbox.canSend === false) {
+    mailRenderBanner();
+    return mailToast('Not allowed to send yet - reconnect Google.', 'err');
+  }
+  if (!mbox.thread || mbox.thread.id !== threadId) await mailOpenThread(threadId);
+  const t = mbox.thread;
+  if (!t || t.id !== threadId) return;
+  const d = mailBtnDraft(b, t, msg);
+  if (!mailSplit(d.to).length) return mailToast('"' + mailBtnLabel(b) + '": nobody to send it to.', 'err');
+  if (b.confirm && !window.confirm(mailBtnLabel(b) + '\n\nSend "' + (d.subject || '(no subject)') + '" to ' + d.to + (d.cc ? ', cc ' + d.cc : '') + '?')) return;
+  const src = b.kind === 'forward' ? d.forwardOf || {} : {};
+  const files = [];
+  if (b.kind === 'forward') {
+    let total = 0;
+    for (const a of (src.attachments || []).filter((x) => !x.inline)) {
+      if (total + (a.size || 0) > MAIL_SEND_MAX) break;
+      total += a.size || 0;
+      files.push(a);
+      d.attachments.push({ name: a.filename, mimeType: a.mimeType, size: a.size || 0, b64: null, fwd: true });
+    }
+  }
+  const name = mailBtnLabel(b);
+  mbox.mbBusy = true;
+  mailButtonsPaint();
+  try {
+    mailToast(files.length ? name + ' - fetching ' + files.length + ' file(s)…' : name + ' - sending…');
+    await Promise.all(
+      d.attachments.map(async (att, i) => {
+        att.b64 = await mailAttB64(src, files[i]);
+        att.failed = !att.b64;
+      })
+    );
+    const atts = d.attachments.filter((a) => a.b64);
+    const res = await api.mailSend({ ...mailSendPayload(d, atts), delayMs: Math.max(0, mailUndoSec) * 1000 });
+    if (!res || !res.ok) {
+      const err = (res && res.error) || 'unknown';
+      if (/insufficient|scope|permission/i.test(err)) {
+        mbox.canSend = false;
+        mailRenderBanner();
+      }
+      return mailToast(name + ' failed: ' + err, 'err');
+    }
+    if (res.pending) {
+      mailPendingSends.set(res.pending, { draft: d, sendAt: res.sendAt, atts: atts.length });
+      mailSendToast(res.pending);
+      return;
+    }
+    mailAfterSent(d, res, atts.length);
+  } finally {
+    mbox.mbBusy = false;
+    mailButtonsPaint();
+  }
+}
+let mailButtonsSaveTimer = null;
+function mailButtonsSave(later) {
+  clearTimeout(mailButtonsSaveTimer);
+  const run = () => api.saveSettings({ mailButtons });
+  if (later) mailButtonsSaveTimer = setTimeout(run, 400);
+  else run();
+}
+// Settings: one card per button. Rebuilt only on open / add / move / delete - typing patches the
+// button in place (rebuilding would take the cursor out of the field).
+function mailButtonsRender() {
+  const box = els.setMailButtons;
+  if (!box) return;
+  const opts = (map, cur) => Object.entries(map).map(([k, v]) => `<option value="${k}"${k === cur ? ' selected' : ''}>${escapeHtml(v)}</option>`).join('');
+  const v = (s) => escapeHtml(s || '');
+  box.innerHTML = mailButtons.length
+    ? mailButtons
+        .map(
+          (b, i) =>
+            `<div class="mbt-card${mailBtnReady(b) ? '' : ' unset'}" data-id="${v(b.id)}">` +
+            '<div class="mbt-head">' +
+            `<input data-k="label" type="text" spellcheck="false" maxlength="40" placeholder="Button name, e.g. 📨 Send to Agent" value="${v(b.label)}" />` +
+            `<span class="mbt-key">${i < 9 ? 'Alt+' + (i + 1) : ''}</span>` +
+            `<button type="button" class="mail-btn" data-mv="-1" title="Move up"${i ? '' : ' disabled'}>↑</button>` +
+            `<button type="button" class="mail-btn" data-mv="1" title="Move down"${i < mailButtons.length - 1 ? '' : ' disabled'}>↓</button>` +
+            '<button type="button" class="mail-btn" data-del="1" title="Delete this button">✕</button>' +
+            '</div>' +
+            '<div class="mbt-grid">' +
+            `<label>Sends <select data-k="kind">${opts(MAIL_BTN_KINDS, b.kind)}</select></label>` +
+            `<label>Shows <select data-k="where">${opts(MAIL_BTN_WHERE, b.where)}</select></label>` +
+            `<label>To <input data-k="to" type="text" spellcheck="false" value="${v(b.to)}" placeholder="${b.kind === 'reply' ? 'empty = the sender' : 'address, or several with commas'}" /></label>` +
+            `<label>Cc <input data-k="cc" type="text" spellcheck="false" value="${v(b.cc)}" placeholder="optional" /></label>` +
+            `<label class="wide">Subject <input data-k="subject" type="text" spellcheck="false" value="${v(b.subject)}" placeholder="empty = automatic (Fwd: / Re: / the mail's own)" /></label>` +
+            `<label class="wide">Text <textarea data-k="text" rows="2" spellcheck="false" placeholder="on top of the mail, e.g. agent - respond">${v(b.text)}</textarea></label>` +
+            '</div>' +
+            '<div class="mbt-checks">' +
+            `<label class="settings-check"><input data-k="confirm" type="checkbox"${b.confirm ? ' checked' : ''} /> Ask before sending</label>` +
+            `<label class="settings-check"><input data-k="sig" type="checkbox"${b.sig ? ' checked' : ''} /> Add my signature</label>` +
+            '</div>' +
+            '</div>'
+        )
+        .join('')
+    : '<div class="mbt-empty">No buttons yet.</div>';
+}
+function mailButtonsWire() {
+  const box = els.setMailButtons;
+  if (!box) return;
+  const edit = (e, later) => {
+    const f = e.target.closest('[data-k]');
+    const card = e.target.closest('.mbt-card');
+    const b = card && mailButtons.find((x) => x.id === card.dataset.id);
+    if (!f || !b) return;
+    const k = f.dataset.k;
+    b[k] = f.type === 'checkbox' ? f.checked : String(f.value).slice(0, k === 'text' ? 5000 : 500);
+    if (k === 'kind') {
+      const to = card.querySelector('[data-k="to"]');
+      if (to) to.placeholder = b.kind === 'reply' ? 'empty = the sender' : 'address, or several with commas';
+    }
+    card.classList.toggle('unset', !mailBtnReady(b));
+    mailButtonsSave(later);
+    mailButtonsPaint();
+  };
+  box.addEventListener('input', (e) => edit(e, true));
+  box.addEventListener('change', (e) => edit(e, false));
+  box.addEventListener('click', (e) => {
+    const card = e.target.closest('.mbt-card');
+    const i = card ? mailButtons.findIndex((x) => x.id === card.dataset.id) : -1;
+    if (i === -1) return;
+    const mv = e.target.closest('[data-mv]');
+    if (mv) {
+      const j = i + +mv.dataset.mv;
+      if (j < 0 || j >= mailButtons.length) return;
+      [mailButtons[i], mailButtons[j]] = [mailButtons[j], mailButtons[i]];
+    } else if (e.target.closest('[data-del]')) {
+      if (!window.confirm('Delete the button "' + mailBtnLabel(mailButtons[i]) + '"?')) return;
+      mailButtons.splice(i, 1);
+    } else return;
+    mailButtonsSave();
+    mailButtonsRender();
+    mailButtonsPaint();
+  });
+  if (els.setMailButtonAdd) els.setMailButtonAdd.addEventListener('click', () => mailButtonsSetup(null, true));
 }
 // Built once and then only its number changes: repainting the buttons several times a
 // second would swallow a click that lands between mousedown and mouseup.
@@ -19272,7 +19816,7 @@ async function mailInviteAction(act, m, ics, ev, st, draw) {
   if (act === 'settings') return openSettings();
   if (act === 'open') {
     const link = st.info && st.info.event && st.info.event.htmlLink;
-    if (link) createWebTab(link);
+    if (link) openLinkInTab(link);
     return;
   }
   if (act === 'ask') {
@@ -23849,6 +24393,8 @@ setInterval(() => {
   }
   if (settings && Number.isFinite(settings.mailListW) && settings.mailListW >= MAIL_LIST_MIN) mailListW = Math.round(settings.mailListW);
   if (settings && Number.isFinite(settings.mailUndoSec)) mailUndoSec = Math.max(0, Math.min(60, settings.mailUndoSec));
+  if (settings && Array.isArray(settings.mailButtons)) mailButtons = mailCleanButtons(settings.mailButtons);
+  mailButtonsPaint();
   if (settings && settings.mailSnippets) mailSnippets = mailCleanSnippets(settings.mailSnippets);
   if (settings && Array.isArray(settings.mailCategories)) {
     mailCategories = settings.mailCategories.filter((k) => MAIL_CATEGORIES.some((c) => c.key === k));
@@ -23914,7 +24460,9 @@ setInterval(() => {
   eveningSchedule();
   if (settings && typeof settings.tabHelpKeys === 'boolean') tabHelpKeys = settings.tabHelpKeys;
   if (settings && typeof settings.copyJoinWraps === 'boolean') copyJoinWraps = settings.copyJoinWraps;
-  if (settings && settings.wheelKeys) wheelKeys = settings.wheelKeys;
+  // `wheelMode`, not the old `wheelKeys`: Auto came later and should reach every install
+  // (the old key was also written whenever another field here changed, so it says little).
+  if (settings && typeof settings.wheelMode === 'string' && WHEEL_HELP[settings.wheelMode]) wheelKeys = settings.wheelMode;
   if (settings && settings.tmuxPrefix) tmuxPrefix = settings.tmuxPrefix;
   if (settings && typeof settings.tmuxAutoExit === 'boolean') tmuxAutoExit = settings.tmuxAutoExit;
   if (settings && typeof settings.wheelUpSeq === 'string') wheelUpSeq = settings.wheelUpSeq;
