@@ -1144,7 +1144,14 @@ function attachTermPageWheel(paneEl, id) {
       // a trackpad ~1px per event), so accumulate and emit one key per step - otherwise
       // a single trackpad flick would fire dozens of keys.
       const step = kind === 'page' || kind === 'tmux' || kind === 'ctrlbf' ? WHEEL_PAGE_STEP_BIG : WHEEL_PAGE_STEP;
-      const px = e.deltaMode === 1 ? e.deltaY * 16 : e.deltaMode === 2 ? e.deltaY * 400 : e.deltaY;
+      // macOS turns Shift+scroll into a HORIZONTAL scroll (deltaY 0, deltaX set), so with Shift
+      // and no vertical part the horizontal one counts.
+      const d = e.shiftKey && !e.deltaY ? e.deltaX : e.deltaY;
+      const px = e.deltaMode === 1 ? d * 16 : e.deltaMode === 2 ? d * 400 : d;
+      // A trackpad sends events with no vertical part in between (gesture start, a sideways
+      // drift). Those must not count as "turned around", or the sum never reaches a step
+      // (the Mac report: the trackpad did nothing).
+      if (!px) return;
       if (accum && Math.sign(px) !== Math.sign(accum)) accum = 0; // turned around: start fresh
       accum += px;
       const n = Math.trunc(accum / step);
